@@ -1,0 +1,17 @@
+namespace msync_ffi {
+    string canonicalize_tag_json(string raw);
+    string recommend_tags_json(string request_json);
+    string parse_chapter_number_json(string name, f64? explicit_number);
+    string match_canonical_work_json(string request_json);
+    string encode_sync_ops_gzip_base64(string ops_json);
+    string decode_sync_ops_gzip_base64(string gzip_base64);
+    string apply_sync_batch_json(string request_json);
+    string compact_sync_ops_json(string ops_json);
+    string sign_s3_request_json(string request_json);
+    string parse_webdav_hrefs_json(string xml);
+    string import_tachibk_base64_json(string tachibk_base64, string device_id, i64 now_ms);
+    string add_profile_json(string request_json);
+    string unlock_profile_by_pin_json(string request_json);
+    string encrypt_e2e_payload_base64(string secret, string salt_hex, string plaintext_base64);
+    string decrypt_e2e_payload_base64(string secret, string salt_hex, string envelope_base64);
+};

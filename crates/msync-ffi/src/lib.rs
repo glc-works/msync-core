@@ -1,0 +1,544 @@
+//! Coarse-grained cross-platform FFI facade for MSync.
+//!
+//! Designed so Android (JNI/UniFFI), iOS (Swift/UniFFI), HarmonyOS NEXT (NAPI C++ / ohos-rs),
+//! Desktop (C ABI), and Browser (`msync-wasm`) all invoke the exact same batch operations
+//! without per-frame FFI marshalling overhead.
+
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine;
+use msync_canon::{
+    CanonicalTag, CanonicalWork, ChapterNumberNormalizer, ExternalIds, MatchDecision,
+    SourceBinding, TagNormalizer, WorkMatcher,
+};
+use msync_engine::{
+    merge::compact_operations, parse_webdav_propfind_hrefs, S3SigV4Signer, S3SignParams,
+    SyncSnapshotState,
+};
+use msync_migrate::{decode_tachibk, import_tachibk};
+use msync_profile::{
+    decrypt_sync_payload, derive_e2e_key, encrypt_sync_payload, NsfwPolicy, ProfileConfig,
+    ProfileRegistry,
+};
+use msync_protocol::{decode_ops_gzip, encode_ops_gzip, SyncOperation};
+use serde::{Deserialize, Serialize};
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+use thiserror::Error;
+
+#[derive(Debug, Error)]
+pub enum FfiError {
+    #[error("JSON error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("Base64 error: {0}")]
+    Base64(#[from] base64::DecodeError),
+    #[error("Hex error: {0}")]
+    Hex(#[from] hex::FromHexError),
+    #[error("Invalid 16-byte salt length")]
+    InvalidSaltLength,
+    #[error("Protocol error: {0}")]
+    Protocol(#[from] msync_protocol::ProtocolError),
+    #[error("Migration error: {0}")]
+    Migration(#[from] msync_migrate::TachibkMigrationError),
+    #[error("Profile error: {0}")]
+    Profile(#[from] msync_profile::ProfileError),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct FfiEnvelope<T: Serialize> {
+    ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    data: Option<T>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn to_envelope_json<T: Serialize>(res: Result<T, FfiError>) -> String {
+    let env = match res {
+        Ok(data) => FfiEnvelope {
+            ok: true,
+            data: Some(data),
+            error: None,
+        },
+        Err(err) => FfiEnvelope {
+            ok: false,
+            data: None,
+            error: Some(err.to_string()),
+        },
+    };
+    serde_json::to_string(&env)
+        .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization failed"}"#.to_string())
+}
+
+// --- High-level Rust facade (reused by C ABI, UniFFI, ohos-rs, and msync-wasm) ---
+
+pub fn canonicalize_tag_json(raw: &str) -> String {
+    to_envelope_json(Ok(TagNormalizer::canonicalize(raw)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct RecommendTagsRequest {
+    catalog: BTreeMap<String, CanonicalTag>,
+    query: Option<String>,
+    #[serde(default)]
+    selected_ids: BTreeSet<String>,
+    #[serde(default = "default_limit")]
+    limit: usize,
+}
+
+fn default_limit() -> usize {
+    12
+}
+
+pub fn recommend_tags_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let req: RecommendTagsRequest = serde_json::from_str(request_json)?;
+        Ok(TagNormalizer::recommend_tags(
+            &req.catalog,
+            req.query.as_deref(),
+            &req.selected_ids,
+            req.limit,
+        ))
+    })())
+}
+
+pub fn parse_chapter_number_json(name: &str, explicit_number: Option<f64>) -> String {
+    to_envelope_json(Ok(ChapterNumberNormalizer::parse(name, explicit_number)))
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchWorkRequest {
+    existing: Vec<CanonicalWork>,
+    candidate_title: String,
+    candidate_author: Option<String>,
+    #[serde(default)]
+    candidate_ids: ExternalIds,
+    candidate_binding: Option<SourceBinding>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct MatchWorkResponse {
+    decision: &'static str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    work_id: Option<String>,
+}
+
+pub fn match_canonical_work_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let req: MatchWorkRequest = serde_json::from_str(request_json)?;
+        let resp = match WorkMatcher::match_candidate(
+            &req.existing,
+            &req.candidate_title,
+            req.candidate_author.as_deref(),
+            &req.candidate_ids,
+            req.candidate_binding.as_ref(),
+        ) {
+            MatchDecision::AutoLink { work_id } => MatchWorkResponse {
+                decision: "AUTO_LINK",
+                work_id: Some(work_id),
+            },
+            MatchDecision::SuggestMerge { work_id } => MatchWorkResponse {
+                decision: "SUGGEST_MERGE",
+                work_id: Some(work_id),
+            },
+            MatchDecision::CreateNew => MatchWorkResponse {
+                decision: "CREATE_NEW",
+                work_id: None,
+            },
+        };
+        Ok(resp)
+    })())
+}
+
+pub fn encode_sync_ops_gzip_base64(ops_json: &str) -> String {
+    to_envelope_json((|| {
+        let ops: Vec<SyncOperation> = serde_json::from_str(ops_json)?;
+        let gz = encode_ops_gzip(&ops)?;
+        Ok(BASE64.encode(gz))
+    })())
+}
+
+pub fn decode_sync_ops_gzip_base64(gzip_base64: &str) -> String {
+    to_envelope_json((|| {
+        let bytes = BASE64.decode(gzip_base64.trim())?;
+        let ops = decode_ops_gzip(&bytes)?;
+        Ok(ops)
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplySyncBatchRequest {
+    state: SyncSnapshotState,
+    ops: Vec<SyncOperation>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct ApplySyncBatchResponse {
+    state: SyncSnapshotState,
+    applied: usize,
+    skipped_stale: usize,
+    skipped_tombstoned: usize,
+}
+
+pub fn apply_sync_batch_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let mut req: ApplySyncBatchRequest = serde_json::from_str(request_json)?;
+        let report = req.state.apply_operations(&req.ops);
+        Ok(ApplySyncBatchResponse {
+            state: req.state,
+            applied: report.applied,
+            skipped_stale: report.skipped_stale,
+            skipped_tombstoned: report.skipped_tombstoned,
+        })
+    })())
+}
+
+pub fn compact_sync_ops_json(ops_json: &str) -> String {
+    to_envelope_json((|| {
+        let ops: Vec<SyncOperation> = serde_json::from_str(ops_json)?;
+        Ok(compact_operations(&ops))
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct S3SignRequest {
+    method: String,
+    host: String,
+    canonical_uri: String,
+    #[serde(default)]
+    canonical_query: String,
+    region: String,
+    access_key: String,
+    secret_key: String,
+    amz_date: String,
+    #[serde(default)]
+    payload_base64: String,
+}
+
+pub fn sign_s3_request_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let req: S3SignRequest = serde_json::from_str(request_json)?;
+        let payload = if req.payload_base64.is_empty() {
+            Vec::new()
+        } else {
+            BASE64.decode(req.payload_base64.trim())?
+        };
+        let headers = S3SigV4Signer::sign_headers(&S3SignParams {
+            method: &req.method,
+            host: &req.host,
+            canonical_uri: &req.canonical_uri,
+            canonical_query: &req.canonical_query,
+            region: &req.region,
+            access_key: &req.access_key,
+            secret_key: &req.secret_key,
+            amz_date: &req.amz_date,
+            payload: &payload,
+        });
+        Ok(headers)
+    })())
+}
+
+pub fn parse_webdav_hrefs_json(xml: &str) -> String {
+    to_envelope_json(Ok(parse_webdav_propfind_hrefs(xml)))
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TachibkImportSummary {
+    works: Vec<CanonicalWork>,
+    sync_ops: Vec<SyncOperation>,
+    imported_manga_count: usize,
+    imported_category_count: usize,
+    imported_chapter_progress_count: usize,
+    imported_history_count: usize,
+}
+
+pub fn import_tachibk_base64_json(tachibk_base64: &str, device_id: &str, now_ms: i64) -> String {
+    to_envelope_json((|| {
+        let raw = BASE64.decode(tachibk_base64.trim())?;
+        let backup = decode_tachibk(&raw)?;
+        let res = import_tachibk(&backup, device_id, now_ms);
+        Ok(TachibkImportSummary {
+            works: res.works,
+            sync_ops: res.sync_ops,
+            imported_manga_count: res.imported_manga_count,
+            imported_category_count: res.imported_category_count,
+            imported_chapter_progress_count: res.imported_chapter_progress_count,
+            imported_history_count: res.imported_history_count,
+        })
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AddProfileRequest {
+    registry: ProfileRegistry,
+    display_name: String,
+    #[serde(default)]
+    is_hidden: bool,
+    #[serde(default)]
+    allow_nsfw: bool,
+    #[serde(default)]
+    flag_secure: bool,
+    #[serde(default)]
+    e2e_encrypted_sync: bool,
+    #[serde(default)]
+    auto_lock_seconds: u32,
+    pin: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AddProfileResponse {
+    profile_id: String,
+    registry: ProfileRegistry,
+}
+
+pub fn add_profile_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let mut req: AddProfileRequest = serde_json::from_str(request_json)?;
+        let mut profile = ProfileConfig::new_custom(req.display_name);
+        profile.is_hidden = req.is_hidden;
+        profile.nsfw_policy = if req.allow_nsfw {
+            NsfwPolicy::Allow
+        } else {
+            NsfwPolicy::Block
+        };
+        profile.flag_secure = req.flag_secure;
+        profile.e2e_encrypted_sync = req.e2e_encrypted_sync;
+        profile.auto_lock_seconds = req.auto_lock_seconds;
+        if let Some(ref pin) = req.pin {
+            profile.set_pin(pin)?;
+        }
+        let profile_id = req.registry.add_profile(profile);
+        Ok(AddProfileResponse {
+            profile_id,
+            registry: req.registry,
+        })
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct UnlockProfileRequest {
+    registry: ProfileRegistry,
+    pin: String,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct UnlockProfileResponse {
+    unlocked: bool,
+    active_profile_id: String,
+    sync_devices_prefix: String,
+    registry: ProfileRegistry,
+}
+
+pub fn unlock_profile_by_pin_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let mut req: UnlockProfileRequest = serde_json::from_str(request_json)?;
+        let unlocked = req.registry.unlock_by_pin(&req.pin).is_some();
+        let active = req.registry.active_profile().clone();
+        Ok(UnlockProfileResponse {
+            unlocked,
+            active_profile_id: active.profile_id.clone(),
+            sync_devices_prefix: active.sync_devices_prefix(),
+            registry: req.registry,
+        })
+    })())
+}
+
+pub fn encrypt_e2e_payload_base64(secret: &str, salt_hex: &str, plaintext_base64: &str) -> String {
+    to_envelope_json((|| {
+        let salt_vec = hex::decode(salt_hex.trim())?;
+        let salt: [u8; 16] = salt_vec
+            .try_into()
+            .map_err(|_| FfiError::InvalidSaltLength)?;
+        let key = derive_e2e_key(secret, &salt)?;
+        let plaintext = BASE64.decode(plaintext_base64.trim())?;
+        let encrypted = encrypt_sync_payload(&key, &plaintext)?;
+        Ok(BASE64.encode(encrypted))
+    })())
+}
+
+pub fn decrypt_e2e_payload_base64(secret: &str, salt_hex: &str, envelope_base64: &str) -> String {
+    to_envelope_json((|| {
+        let salt_vec = hex::decode(salt_hex.trim())?;
+        let salt: [u8; 16] = salt_vec
+            .try_into()
+            .map_err(|_| FfiError::InvalidSaltLength)?;
+        let key = derive_e2e_key(secret, &salt)?;
+        let envelope = BASE64.decode(envelope_base64.trim())?;
+        let decrypted = decrypt_sync_payload(&key, &envelope)?;
+        Ok(BASE64.encode(decrypted))
+    })())
+}
+
+// --- C ABI exports for HarmonyOS NEXT (NAPI C++), iOS Swift, Android JNA/JNI, & Desktop ---
+
+fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: Caller passes a valid NUL-terminated UTF-8 C string.
+    unsafe { CStr::from_ptr(ptr) }.to_str().ok()
+}
+
+fn into_c_string(s: String) -> *mut c_char {
+    CString::new(s)
+        .unwrap_or_else(|_| CString::new(r#"{"ok":false,"error":"interior nul"}"#).unwrap())
+        .into_raw()
+}
+
+/// Frees a string previously returned by any `msync_*` C ABI function.
+///
+/// # Safety
+/// `ptr` must be null or a pointer returned by a `msync_*` function in this library and freed once.
+#[no_mangle]
+pub unsafe extern "C" fn msync_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        drop(CString::from_raw(ptr));
+    }
+}
+
+#[no_mangle]
+pub extern "C" fn msync_canonicalize_tag(raw: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(raw) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(canonicalize_tag_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_recommend_tags(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(recommend_tags_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_apply_sync_batch(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(apply_sync_batch_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_import_tachibk_base64(
+    tachibk_base64: *const c_char,
+    device_id: *const c_char,
+    now_ms: i64,
+) -> *mut c_char {
+    let (Some(b64), Some(dev)) = (cstr_to_str(tachibk_base64), cstr_to_str(device_id)) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(import_tachibk_base64_json(b64, dev, now_ms))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_add_profile(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(add_profile_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_unlock_profile_by_pin(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(unlock_profile_by_pin_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_sign_s3_request(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(sign_s3_request_json(input))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn c_abi_tag_canonicalization_and_null_safety() {
+        let null_ptr = msync_canonicalize_tag(std::ptr::null());
+        let null_str = unsafe { CStr::from_ptr(null_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        unsafe { msync_free_string(null_ptr) };
+        assert!(null_str.contains(r#""ok":false"#));
+
+        let input = CString::new("Fiksi Ilmiah (42)").unwrap();
+        let out_ptr = msync_canonicalize_tag(input.as_ptr());
+        let out_str = unsafe { CStr::from_ptr(out_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
+        unsafe { msync_free_string(out_ptr) };
+        assert!(out_str.contains(r#""ok":true"#));
+        assert!(out_str.contains(r#""id":"sci-fi""#));
+    }
+
+    #[test]
+    fn profile_and_e2e_round_trip_through_ffi_facade() {
+        let reg = ProfileRegistry::default();
+        let add_req = serde_json::json!({
+            "registry": reg,
+            "displayName": "Private Vault",
+            "isHidden": true,
+            "allowNsfw": true,
+            "flagSecure": true,
+            "e2eEncryptedSync": true,
+            "autoLockSeconds": 30,
+            "pin": "558899"
+        })
+        .to_string();
+        let add_resp: serde_json::Value =
+            serde_json::from_str(&add_profile_json(&add_req)).unwrap();
+        assert_eq!(add_resp["ok"], true);
+        let new_reg = &add_resp["data"]["registry"];
+
+        let unlock_req = serde_json::json!({
+            "registry": new_reg,
+            "pin": "558899"
+        })
+        .to_string();
+        let unlock_resp: serde_json::Value =
+            serde_json::from_str(&unlock_profile_by_pin_json(&unlock_req)).unwrap();
+        assert_eq!(unlock_resp["ok"], true);
+        assert_eq!(unlock_resp["data"]["unlocked"], true);
+        assert!(unlock_resp["data"]["syncDevicesPrefix"]
+            .as_str()
+            .unwrap()
+            .starts_with("profiles/prof_"));
+
+        let salt_hex = "0102030405060708090a0b0c0d0e0f10";
+        let plain_b64 = BASE64.encode(b"secret-sync-ops");
+        let enc: serde_json::Value =
+            serde_json::from_str(&encrypt_e2e_payload_base64("558899", salt_hex, &plain_b64))
+                .unwrap();
+        assert_eq!(enc["ok"], true);
+        let dec: serde_json::Value = serde_json::from_str(&decrypt_e2e_payload_base64(
+            "558899",
+            salt_hex,
+            enc["data"].as_str().unwrap(),
+        ))
+        .unwrap();
+        assert_eq!(dec["ok"], true);
+        assert_eq!(dec["data"].as_str().unwrap(), plain_b64);
+    }
+}

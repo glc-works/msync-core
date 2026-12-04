@@ -9,6 +9,8 @@ Cross-platform pure-Rust core for the **MSync** ecosystem (Android, HarmonyOS 2â
 - **`msync-engine`**: Deterministic LWW + tombstone conflict merge engine, snapshot compaction, pure-Rust AWS Signature V4 (`S3SigV4Signer`), and WebDAV `PROPFIND` href parsing.
 - **`msync-migrate`**: Zero-friction migration from Mihon/Tachiyomi â€” `.tachibk` (Gzip Protobuf) import/export, zero-copy dual-read support for both loose-image folders and `.cbz` archives (`ComicInfo.xml` + `msync.json`), and crash-safe atomic CBZ compaction.
 - **`msync-profile`**: Unlimited $N$-profile registry (`default` + custom/stealth profiles), Argon2id PIN hashing with stealth PIN routing, backward-compatible per-profile sync namespaces (`devices/` vs `profiles/<profileId>/devices/`), and `XChaCha20-Poly1305` E2E payload encryption.
+- **`msync-ffi`**: Coarse-grained cross-platform FFI facade (`cdylib` + `staticlib` C ABI + `msync_ffi.udl` UniFFI contract) for Android, iOS, HarmonyOS NEXT (NAPI), and Desktop.
+- **`msync-wasm`**: `wasm-bindgen` WebAssembly adapter for Browser & Web Worker clients.
 
 ## Local Verification
 

@@ -1,0 +1,78 @@
+//! WebAssembly (`wasm-bindgen`) adapter exposing `msync-ffi` for Browser and Web Worker clients.
+
+use wasm_bindgen::prelude::*;
+
+#[wasm_bindgen]
+pub fn canonicalize_tag(raw: &str) -> String {
+    msync_ffi::canonicalize_tag_json(raw)
+}
+
+#[wasm_bindgen]
+pub fn recommend_tags(request_json: &str) -> String {
+    msync_ffi::recommend_tags_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn parse_chapter_number(name: &str, explicit_number: Option<f64>) -> String {
+    msync_ffi::parse_chapter_number_json(name, explicit_number)
+}
+
+#[wasm_bindgen]
+pub fn match_canonical_work(request_json: &str) -> String {
+    msync_ffi::match_canonical_work_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn encode_sync_ops_gzip_base64(ops_json: &str) -> String {
+    msync_ffi::encode_sync_ops_gzip_base64(ops_json)
+}
+
+#[wasm_bindgen]
+pub fn decode_sync_ops_gzip_base64(gzip_base64: &str) -> String {
+    msync_ffi::decode_sync_ops_gzip_base64(gzip_base64)
+}
+
+#[wasm_bindgen]
+pub fn apply_sync_batch(request_json: &str) -> String {
+    msync_ffi::apply_sync_batch_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn compact_sync_ops(ops_json: &str) -> String {
+    msync_ffi::compact_sync_ops_json(ops_json)
+}
+
+#[wasm_bindgen]
+pub fn sign_s3_request(request_json: &str) -> String {
+    msync_ffi::sign_s3_request_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn parse_webdav_hrefs(xml: &str) -> String {
+    msync_ffi::parse_webdav_hrefs_json(xml)
+}
+
+#[wasm_bindgen]
+pub fn import_tachibk_base64(tachibk_base64: &str, device_id: &str, now_ms: i64) -> String {
+    msync_ffi::import_tachibk_base64_json(tachibk_base64, device_id, now_ms)
+}
+
+#[wasm_bindgen]
+pub fn add_profile(request_json: &str) -> String {
+    msync_ffi::add_profile_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn unlock_profile_by_pin(request_json: &str) -> String {
+    msync_ffi::unlock_profile_by_pin_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn encrypt_e2e_payload_base64(secret: &str, salt_hex: &str, plaintext_base64: &str) -> String {
+    msync_ffi::encrypt_e2e_payload_base64(secret, salt_hex, plaintext_base64)
+}
+
+#[wasm_bindgen]
+pub fn decrypt_e2e_payload_base64(secret: &str, salt_hex: &str, envelope_base64: &str) -> String {
+    msync_ffi::decrypt_e2e_payload_base64(secret, salt_hex, envelope_base64)
+}
