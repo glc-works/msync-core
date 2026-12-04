@@ -77,6 +77,36 @@ fn hmac_sha256(key: &[u8], data: &[u8]) -> Vec<u8> {
     mac.finalize().into_bytes().to_vec()
 }
 
+/// Extracts `<Key>` and `<CommonPrefixes><Prefix>` entries from an S3 ListObjectsV2 XML response.
+pub fn parse_s3_list_objects_keys(xml: &str) -> Vec<String> {
+    let mut results = Vec::new();
+    for tag in ["Key", "Prefix"] {
+        let open = format!("<{tag}>");
+        let close = format!("</{tag}>");
+        let mut cursor = xml;
+        while let Some(start) = cursor.find(&open) {
+            let after_open = &cursor[start + open.len()..];
+            let Some(end) = after_open.find(&close) else {
+                break;
+            };
+            let raw = after_open[..end].trim();
+            if !raw.is_empty() {
+                let decoded = raw
+                    .replace("&amp;", "&")
+                    .replace("&lt;", "<")
+                    .replace("&gt;", ">")
+                    .replace("&quot;", "\"")
+                    .replace("&apos;", "'");
+                if !results.contains(&decoded) {
+                    results.push(decoded);
+                }
+            }
+            cursor = &after_open[end + close.len()..];
+        }
+    }
+    results
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -104,5 +134,21 @@ mod tests {
             "AWS4-HMAC-SHA256 Credential=AKIAIOSFODNN7EXAMPLE/20130524/us-east-1/s3/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature="
         ));
         assert_eq!(auth.rsplit('=').next().unwrap().len(), 64);
+    }
+
+    #[test]
+    fn parses_s3_list_objects_v2_keys_and_prefixes() {
+        let xml = r#"
+            <ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">
+                <Prefix>devices/</Prefix>
+                <Contents><Key>devices/dev-a/head.json</Key></Contents>
+                <Contents><Key>devices/dev-b/head.json</Key></Contents>
+                <CommonPrefixes><Prefix>devices/dev-c/</Prefix></CommonPrefixes>
+            </ListBucketResult>
+        "#;
+        let keys = parse_s3_list_objects_keys(xml);
+        assert!(keys.contains(&"devices/dev-a/head.json".to_string()));
+        assert!(keys.contains(&"devices/dev-b/head.json".to_string()));
+        assert!(keys.contains(&"devices/dev-c/".to_string()));
     }
 }

@@ -11,13 +11,16 @@ use msync_canon::{
     SourceBinding, TagNormalizer, WorkMatcher,
 };
 use msync_engine::{
-    merge::compact_operations, parse_webdav_propfind_hrefs, S3SigV4Signer, S3SignParams,
-    SyncSnapshotState,
+    merge::compact_operations, parse_s3_list_objects_keys, parse_webdav_propfind_hrefs,
+    S3SigV4Signer, S3SignParams, SyncSnapshotState,
 };
-use msync_migrate::{decode_tachibk, import_tachibk};
+use msync_migrate::{
+    decode_tachibk, export_works_to_tachibk, import_tachibk, inspect_cbz_bytes,
+    read_cbz_entry_bytes, ExportWorkInput,
+};
 use msync_profile::{
     decrypt_sync_payload, derive_e2e_key, encrypt_sync_payload, NsfwPolicy, ProfileConfig,
-    ProfileRegistry,
+    ProfileRegistry, DEFAULT_PROFILE_ID,
 };
 use msync_protocol::{decode_ops_gzip, encode_ops_gzip, SyncOperation};
 use serde::{Deserialize, Serialize};
@@ -36,10 +39,14 @@ pub enum FfiError {
     Hex(#[from] hex::FromHexError),
     #[error("Invalid 16-byte salt length")]
     InvalidSaltLength,
+    #[error("Invalid or duplicate profileId (use 3-64 ASCII letters, digits, '_' or '-', not 'default')")]
+    InvalidProfileId,
     #[error("Protocol error: {0}")]
     Protocol(#[from] msync_protocol::ProtocolError),
     #[error("Migration error: {0}")]
     Migration(#[from] msync_migrate::TachibkMigrationError),
+    #[error("Archive error: {0}")]
+    Archive(#[from] msync_migrate::ArchiveError),
     #[error("Profile error: {0}")]
     Profile(#[from] msync_profile::ProfileError),
 }
@@ -249,6 +256,34 @@ pub fn parse_webdav_hrefs_json(xml: &str) -> String {
     to_envelope_json(Ok(parse_webdav_propfind_hrefs(xml)))
 }
 
+pub fn parse_s3_list_objects_keys_json(xml: &str) -> String {
+    to_envelope_json(Ok(parse_s3_list_objects_keys(xml)))
+}
+
+pub fn export_tachibk_base64_json(works_json: &str, now_ms: i64) -> String {
+    to_envelope_json((|| {
+        let works: Vec<ExportWorkInput> = serde_json::from_str(works_json)?;
+        let bytes = export_works_to_tachibk(&works, now_ms)?;
+        Ok(BASE64.encode(bytes))
+    })())
+}
+
+pub fn inspect_cbz_base64_json(cbz_base64: &str) -> String {
+    to_envelope_json((|| {
+        let bytes = BASE64.decode(cbz_base64.trim())?;
+        let info = inspect_cbz_bytes(&bytes)?;
+        Ok(info)
+    })())
+}
+
+pub fn read_cbz_entry_base64_json(cbz_base64: &str, entry_name: &str) -> String {
+    to_envelope_json((|| {
+        let bytes = BASE64.decode(cbz_base64.trim())?;
+        let data = read_cbz_entry_bytes(&bytes, entry_name)?;
+        Ok(BASE64.encode(data))
+    })())
+}
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct TachibkImportSummary {
@@ -288,6 +323,8 @@ struct AddProfileRequest {
     registry: ProfileRegistry,
     display_name: String,
     #[serde(default)]
+    profile_id: Option<String>,
+    #[serde(default)]
     is_hidden: bool,
     #[serde(default)]
     allow_nsfw: bool,
@@ -307,10 +344,30 @@ struct AddProfileResponse {
     registry: ProfileRegistry,
 }
 
+fn validate_custom_profile_id(raw: &str, registry: &ProfileRegistry) -> Result<String, FfiError> {
+    let trimmed = raw.trim();
+    if trimmed.len() < 3
+        || trimmed.len() > 64
+        || trimmed.eq_ignore_ascii_case(DEFAULT_PROFILE_ID)
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
+        || registry.profiles.iter().any(|p| p.profile_id == trimmed)
+    {
+        return Err(FfiError::InvalidProfileId);
+    }
+    Ok(trimmed.to_string())
+}
+
 pub fn add_profile_json(request_json: &str) -> String {
     to_envelope_json((|| {
         let mut req: AddProfileRequest = serde_json::from_str(request_json)?;
         let mut profile = ProfileConfig::new_custom(req.display_name);
+        if let Some(ref custom_id) = req.profile_id {
+            if !custom_id.trim().is_empty() {
+                profile.profile_id = validate_custom_profile_id(custom_id, &req.registry)?;
+            }
+        }
         profile.is_hidden = req.is_hidden;
         profile.nsfw_policy = if req.allow_nsfw {
             NsfwPolicy::Allow
@@ -486,6 +543,128 @@ pub extern "C" fn msync_sign_s3_request(request_json: *const c_char) -> *mut c_c
     into_c_string(sign_s3_request_json(input))
 }
 
+#[no_mangle]
+pub extern "C" fn msync_encode_sync_ops_gzip_base64(ops_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(ops_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(encode_sync_ops_gzip_base64(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_decode_sync_ops_gzip_base64(gzip_base64: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(gzip_base64) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(decode_sync_ops_gzip_base64(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_parse_webdav_hrefs(xml: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(xml) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(parse_webdav_hrefs_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_parse_s3_list_objects_keys(xml: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(xml) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(parse_s3_list_objects_keys_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_export_tachibk_base64(
+    works_json: *const c_char,
+    now_ms: i64,
+) -> *mut c_char {
+    let Some(input) = cstr_to_str(works_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(export_tachibk_base64_json(input, now_ms))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_inspect_cbz_base64(cbz_base64: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(cbz_base64) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(inspect_cbz_base64_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_read_cbz_entry_base64(
+    cbz_base64: *const c_char,
+    entry_name: *const c_char,
+) -> *mut c_char {
+    let (Some(b64), Some(entry)) = (cstr_to_str(cbz_base64), cstr_to_str(entry_name)) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(read_cbz_entry_base64_json(b64, entry))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_encrypt_e2e_mse2_base64(
+    secret: *const c_char,
+    plaintext_base64: *const c_char,
+) -> *mut c_char {
+    let (Some(sec), Some(plain)) = (cstr_to_str(secret), cstr_to_str(plaintext_base64)) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(encrypt_e2e_mse2_base64(sec, plain))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_encrypt_e2e_payload_base64(
+    secret: *const c_char,
+    salt_hex: *const c_char,
+    plaintext_base64: *const c_char,
+) -> *mut c_char {
+    let (Some(sec), Some(salt), Some(plain)) = (
+        cstr_to_str(secret),
+        cstr_to_str(salt_hex),
+        cstr_to_str(plaintext_base64),
+    ) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(encrypt_e2e_payload_base64(sec, salt, plain))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_decrypt_e2e_payload_base64(
+    secret: *const c_char,
+    salt_hex: *const c_char,
+    envelope_base64: *const c_char,
+) -> *mut c_char {
+    let (Some(sec), Some(salt), Some(env)) = (
+        cstr_to_str(secret),
+        cstr_to_str(salt_hex),
+        cstr_to_str(envelope_base64),
+    ) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(decrypt_e2e_payload_base64(sec, salt, env))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_parse_chapter_number(
+    name: *const c_char,
+    has_explicit: i32,
+    explicit_number: f64,
+) -> *mut c_char {
+    let Some(input) = cstr_to_str(name) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    let explicit = if has_explicit != 0 {
+        Some(explicit_number)
+    } else {
+        None
+    };
+    into_c_string(parse_chapter_number_json(input, explicit))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -517,6 +696,7 @@ mod tests {
         let add_req = serde_json::json!({
             "registry": reg,
             "displayName": "Private Vault",
+            "profileId": "prof_android_pair_01",
             "isHidden": true,
             "allowNsfw": true,
             "flagSecure": true,
@@ -528,7 +708,19 @@ mod tests {
         let add_resp: serde_json::Value =
             serde_json::from_str(&add_profile_json(&add_req)).unwrap();
         assert_eq!(add_resp["ok"], true);
+        assert_eq!(add_resp["data"]["profileId"], "prof_android_pair_01");
         let new_reg = &add_resp["data"]["registry"];
+
+        // Duplicate custom profileId must be rejected
+        let dup_req = serde_json::json!({
+            "registry": new_reg,
+            "displayName": "Dup Vault",
+            "profileId": "prof_android_pair_01"
+        })
+        .to_string();
+        let dup_resp: serde_json::Value =
+            serde_json::from_str(&add_profile_json(&dup_req)).unwrap();
+        assert_eq!(dup_resp["ok"], false);
 
         let unlock_req = serde_json::json!({
             "registry": new_reg,
@@ -539,10 +731,10 @@ mod tests {
             serde_json::from_str(&unlock_profile_by_pin_json(&unlock_req)).unwrap();
         assert_eq!(unlock_resp["ok"], true);
         assert_eq!(unlock_resp["data"]["unlocked"], true);
-        assert!(unlock_resp["data"]["syncDevicesPrefix"]
-            .as_str()
-            .unwrap()
-            .starts_with("profiles/prof_"));
+        assert_eq!(
+            unlock_resp["data"]["syncDevicesPrefix"],
+            "profiles/prof_android_pair_01/devices"
+        );
 
         let salt_hex = "0102030405060708090a0b0c0d0e0f10";
         let plain_b64 = BASE64.encode(b"secret-sync-ops");
@@ -558,5 +750,23 @@ mod tests {
         .unwrap();
         assert_eq!(dec["ok"], true);
         assert_eq!(dec["data"].as_str().unwrap(), plain_b64);
+
+        // C ABI MSE2 round-trip
+        let c_sec = CString::new("vault-secret").unwrap();
+        let c_plain = CString::new(plain_b64.clone()).unwrap();
+        let c_empty = CString::new("").unwrap();
+        let enc_ptr = msync_encrypt_e2e_mse2_base64(c_sec.as_ptr(), c_plain.as_ptr());
+        let enc_json = unsafe { CStr::from_ptr(enc_ptr) }.to_str().unwrap().to_string();
+        unsafe { msync_free_string(enc_ptr) };
+        let enc_val: serde_json::Value = serde_json::from_str(&enc_json).unwrap();
+        assert_eq!(enc_val["ok"], true);
+
+        let c_env = CString::new(enc_val["data"].as_str().unwrap()).unwrap();
+        let dec_ptr = msync_decrypt_e2e_payload_base64(c_sec.as_ptr(), c_empty.as_ptr(), c_env.as_ptr());
+        let dec_json = unsafe { CStr::from_ptr(dec_ptr) }.to_str().unwrap().to_string();
+        unsafe { msync_free_string(dec_ptr) };
+        let dec_val: serde_json::Value = serde_json::from_str(&dec_json).unwrap();
+        assert_eq!(dec_val["ok"], true);
+        assert_eq!(dec_val["data"].as_str().unwrap(), plain_b64);
     }
 }

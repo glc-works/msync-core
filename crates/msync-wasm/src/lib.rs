@@ -53,6 +53,11 @@ pub fn parse_webdav_hrefs(xml: &str) -> String {
 }
 
 #[wasm_bindgen]
+pub fn parse_s3_list_objects_keys(xml: &str) -> String {
+    msync_ffi::parse_s3_list_objects_keys_json(xml)
+}
+
+#[wasm_bindgen]
 pub fn import_tachibk_base64(tachibk_base64: &str, device_id: &str, now_ms: i64) -> String {
     msync_ffi::import_tachibk_base64_json(tachibk_base64, device_id, now_ms)
 }
