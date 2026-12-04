@@ -374,15 +374,27 @@ pub fn encrypt_e2e_payload_base64(secret: &str, salt_hex: &str, plaintext_base64
     })())
 }
 
+pub fn encrypt_e2e_mse2_base64(secret: &str, plaintext_base64: &str) -> String {
+    to_envelope_json((|| {
+        let plaintext = BASE64.decode(plaintext_base64.trim())?;
+        let encrypted = msync_profile::encrypt_sync_payload_mse2(secret, &plaintext)?;
+        Ok(BASE64.encode(encrypted))
+    })())
+}
+
 pub fn decrypt_e2e_payload_base64(secret: &str, salt_hex: &str, envelope_base64: &str) -> String {
     to_envelope_json((|| {
-        let salt_vec = hex::decode(salt_hex.trim())?;
-        let salt: [u8; 16] = salt_vec
-            .try_into()
-            .map_err(|_| FfiError::InvalidSaltLength)?;
-        let key = derive_e2e_key(secret, &salt)?;
         let envelope = BASE64.decode(envelope_base64.trim())?;
-        let decrypted = decrypt_sync_payload(&key, &envelope)?;
+        let decrypted = if envelope.starts_with(b"MSE2") {
+            msync_profile::decrypt_sync_payload_mse2(secret, &envelope)?
+        } else {
+            let salt_vec = hex::decode(salt_hex.trim())?;
+            let salt: [u8; 16] = salt_vec
+                .try_into()
+                .map_err(|_| FfiError::InvalidSaltLength)?;
+            let key = derive_e2e_key(secret, &salt)?;
+            decrypt_sync_payload(&key, &envelope)?
+        };
         Ok(BASE64.encode(decrypted))
     })())
 }

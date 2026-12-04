@@ -264,6 +264,63 @@ pub fn decrypt_sync_payload(key: &[u8; 32], envelope: &[u8]) -> Result<Vec<u8>, 
         .map_err(|_| ProfileError::DecryptFailed)
 }
 
+const MSE2_MAGIC: &[u8; 4] = b"MSE2";
+const MSE2_SALT_LEN: usize = 16;
+const MSE2_NONCE_LEN: usize = 12;
+const MSE2_PBKDF2_ITERS: u32 = 120_000;
+
+/// Encrypts a sync payload using cross-platform `MSE2` envelope (`PBKDF2-HMAC-SHA256` 120k +
+/// `AES-256-GCM`), 100% wire-compatible with Android `mihon-sync` (`javax.crypto`).
+/// Layout: `b"MSE2" || salt(16) || nonce(12) || ciphertext+gcmTag(16)`.
+pub fn encrypt_sync_payload_mse2(secret: &str, plaintext: &[u8]) -> Result<Vec<u8>, ProfileError> {
+    use aes_gcm::aead::{Aead as GcmAead, KeyInit as GcmKeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    let mut salt = [0u8; MSE2_SALT_LEN];
+    let mut nonce_bytes = [0u8; MSE2_NONCE_LEN];
+    OsRng.fill_bytes(&mut salt);
+    OsRng.fill_bytes(&mut nonce_bytes);
+
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(secret.as_bytes(), &salt, MSE2_PBKDF2_ITERS, &mut key);
+
+    let cipher = Aes256Gcm::new((&key).into());
+    let ciphertext = cipher
+        .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
+        .map_err(|_| ProfileError::EncryptFailed)?;
+
+    let mut out =
+        Vec::with_capacity(MSE2_MAGIC.len() + MSE2_SALT_LEN + MSE2_NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(MSE2_MAGIC);
+    out.extend_from_slice(&salt);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    Ok(out)
+}
+
+/// Decrypts an `MSE2` envelope produced by Android `mihon-sync` or `encrypt_sync_payload_mse2`.
+pub fn decrypt_sync_payload_mse2(secret: &str, envelope: &[u8]) -> Result<Vec<u8>, ProfileError> {
+    use aes_gcm::aead::{Aead as GcmAead, KeyInit as GcmKeyInit};
+    use aes_gcm::{Aes256Gcm, Nonce};
+
+    let header_len = MSE2_MAGIC.len() + MSE2_SALT_LEN + MSE2_NONCE_LEN;
+    if envelope.len() < header_len + 16 || &envelope[..MSE2_MAGIC.len()] != MSE2_MAGIC {
+        return Err(ProfileError::DecryptFailed);
+    }
+    let salt = &envelope[MSE2_MAGIC.len()..MSE2_MAGIC.len() + MSE2_SALT_LEN];
+    let nonce_start = MSE2_MAGIC.len() + MSE2_SALT_LEN;
+    let nonce = Nonce::from_slice(&envelope[nonce_start..header_len]);
+    let ciphertext = &envelope[header_len..];
+
+    let mut key = [0u8; 32];
+    pbkdf2::pbkdf2_hmac::<sha2::Sha256>(secret.as_bytes(), salt, MSE2_PBKDF2_ITERS, &mut key);
+
+    let cipher = Aes256Gcm::new((&key).into());
+    cipher
+        .decrypt(nonce, ciphertext)
+        .map_err(|_| ProfileError::DecryptFailed)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -329,5 +386,22 @@ mod tests {
         let last = tampered.len() - 1;
         tampered[last] ^= 0x01;
         assert!(decrypt_sync_payload(&key, &tampered).is_err());
+    }
+
+    #[test]
+    fn e2e_mse2_aes_gcm_round_trip_and_tamper_rejection() {
+        let payload = br#"[{"opId":"op-android","type":"MANGA_FAVORITE"}]"#;
+        let encrypted = encrypt_sync_payload_mse2("android-shared-secret", payload).unwrap();
+        assert_eq!(&encrypted[..4], b"MSE2");
+
+        let decrypted = decrypt_sync_payload_mse2("android-shared-secret", &encrypted).unwrap();
+        assert_eq!(decrypted, payload);
+
+        assert!(decrypt_sync_payload_mse2("wrong-secret", &encrypted).is_err());
+
+        let mut tampered = encrypted.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 0x01;
+        assert!(decrypt_sync_payload_mse2("android-shared-secret", &tampered).is_err());
     }
 }

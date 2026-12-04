@@ -11,7 +11,8 @@ pub use archive::{
     CbzInspection, ChapterArchiveMeta, CompactionResult, OfflineChapterArchive,
 };
 pub use tachibk::{
-    decode_tachibk, encode_tachibk, import_tachibk, Backup, BackupCategory, BackupChapter,
-    BackupExtensionStore, BackupHistory, BackupManga, BackupSource, BackupTracking,
-    TachibkImportResult, TachibkMigrationError,
+    decode_tachibk, encode_tachibk, export_works_to_tachibk, import_tachibk, Backup,
+    BackupCategory, BackupChapter, BackupExtensionStore, BackupHistory, BackupManga, BackupSource,
+    BackupTracking, ExportSourceBinding, ExportWorkInput, TachibkImportResult,
+    TachibkMigrationError,
 };

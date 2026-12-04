@@ -95,3 +95,16 @@ pub fn read_cbz_entry_bytes(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, J
     msync_migrate::read_cbz_entry_bytes(bytes, entry_name)
         .map_err(|err| JsValue::from_str(&err.to_string()))
 }
+
+#[wasm_bindgen]
+pub fn export_tachibk_bytes(works_json: &str, now_ms: f64) -> Result<Vec<u8>, JsValue> {
+    let works: Vec<msync_migrate::ExportWorkInput> = serde_json::from_str(works_json)
+        .map_err(|err| JsValue::from_str(&format!("Invalid works JSON: {err}")))?;
+    msync_migrate::export_works_to_tachibk(&works, now_ms as i64)
+        .map_err(|err| JsValue::from_str(&err.to_string()))
+}
+
+#[wasm_bindgen]
+pub fn encrypt_e2e_mse2_base64(secret: &str, plaintext_base64: &str) -> String {
+    msync_ffi::encrypt_e2e_mse2_base64(secret, plaintext_base64)
+}

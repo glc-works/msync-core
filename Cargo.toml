@@ -17,12 +17,14 @@ license = "Apache-2.0"
 repository = "https://github.com/glc-works/msync-core"
 
 [workspace.dependencies]
+aes-gcm = "0.10"
 argon2 = "0.5"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
 flate2 = "1.1"
 hex = "0.4"
 hmac = "0.12"
+pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
 prost = "0.13"
 rand = "0.8"
 regex = "1.11"

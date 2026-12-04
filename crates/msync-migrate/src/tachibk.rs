@@ -429,6 +429,137 @@ pub fn import_tachibk(backup: &Backup, device_id: &str, now_ms: i64) -> TachibkI
     }
 }
 
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportSourceBinding {
+    #[serde(default)]
+    pub source_id: i64,
+    #[serde(default)]
+    pub url: String,
+    #[serde(default)]
+    pub source_name: Option<String>,
+}
+
+/// Lightweight work representation accepted from Web/Desktop/Mobile clients to export
+/// back into a standard Mihon `.tachibk` backup (2-way migration, zero lock-in).
+#[derive(Debug, Clone, Default, serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ExportWorkInput {
+    #[serde(default)]
+    pub work_id: String,
+    pub canonical_title: String,
+    #[serde(default)]
+    pub author: Option<String>,
+    #[serde(default)]
+    pub artist: Option<String>,
+    #[serde(default)]
+    pub cover_url: Option<String>,
+    #[serde(default)]
+    pub canonical_tags: Vec<String>,
+    #[serde(default)]
+    pub external_ids: ExternalIds,
+    #[serde(default)]
+    pub source_bindings: Vec<ExportSourceBinding>,
+}
+
+/// Exports MSync library works into a valid Mihon/Tachiyomi `.tachibk` (Gzip Protobuf) backup.
+pub fn export_works_to_tachibk(
+    works: &[ExportWorkInput],
+    now_ms: i64,
+) -> Result<Vec<u8>, TachibkMigrationError> {
+    let mut backup_manga = Vec::new();
+    let mut sources_seen: HashMap<i64, String> = HashMap::new();
+
+    for work in works {
+        let mut tracking = Vec::new();
+        if let Some(mal_id) = work.external_ids.mal {
+            tracking.push(BackupTracking {
+                sync_id: TRACKER_MYANIMELIST,
+                media_id: mal_id,
+                title: work.canonical_title.clone(),
+                ..Default::default()
+            });
+        }
+        if let Some(al_id) = work.external_ids.anilist {
+            tracking.push(BackupTracking {
+                sync_id: TRACKER_ANILIST,
+                media_id: al_id,
+                title: work.canonical_title.clone(),
+                ..Default::default()
+            });
+        }
+        if let Some(ref mu_str) = work.external_ids.mangaupdates {
+            if let Ok(mu_id) = mu_str.parse::<i64>() {
+                tracking.push(BackupTracking {
+                    sync_id: TRACKER_MANGAUPDATES,
+                    media_id: mu_id,
+                    title: work.canonical_title.clone(),
+                    ..Default::default()
+                });
+            }
+        }
+
+        let bindings: Vec<ExportSourceBinding> = if work.source_bindings.is_empty() {
+            vec![ExportSourceBinding {
+                source_id: 0,
+                url: if work.work_id.is_empty() {
+                    format!("/msync/{}", work.canonical_title)
+                } else {
+                    format!("/msync/{}", work.work_id)
+                },
+                source_name: Some("Local / MSync".to_string()),
+            }]
+        } else {
+            work.source_bindings.clone()
+        };
+
+        for binding in bindings {
+            if binding.source_id != 0 {
+                sources_seen.entry(binding.source_id).or_insert_with(|| {
+                    binding
+                        .source_name
+                        .unwrap_or_else(|| format!("Source {}", binding.source_id))
+                });
+            }
+            backup_manga.push(BackupManga {
+                source: binding.source_id,
+                url: if binding.url.is_empty() {
+                    format!("/msync/{}", work.work_id)
+                } else {
+                    binding.url
+                },
+                title: work.canonical_title.clone(),
+                artist: work.artist.clone(),
+                author: work.author.clone(),
+                description: None,
+                genre: work.canonical_tags.clone(),
+                status: 0,
+                thumbnail_url: work.cover_url.clone(),
+                date_added: now_ms,
+                chapters: Vec::new(),
+                categories: Vec::new(),
+                tracking: tracking.clone(),
+                favorite: Some(true),
+                history: Vec::new(),
+                favorite_modified_at: Some(now_ms),
+            });
+        }
+    }
+
+    let backup_sources = sources_seen
+        .into_iter()
+        .map(|(source_id, name)| BackupSource { name, source_id })
+        .collect();
+
+    let backup = Backup {
+        backup_manga,
+        backup_categories: Vec::new(),
+        backup_sources,
+        backup_extension_stores: Vec::new(),
+    };
+    encode_tachibk(&backup)
+}
+
 fn extract_external_ids(tracks: &[BackupTracking]) -> ExternalIds {
     let mut ids = ExternalIds::default();
     for tr in tracks {
@@ -558,5 +689,43 @@ mod tests {
             .sync_ops
             .iter()
             .any(|op| op.op_type == SyncOpType::CategoryUpsert));
+    }
+
+    #[test]
+    fn export_works_to_tachibk_round_trips_cleanly_back_into_mihon() {
+        let exported = export_works_to_tachibk(
+            &[ExportWorkInput {
+                work_id: "msw_01".into(),
+                canonical_title: "Omniscient Reader".into(),
+                author: Some("sing N song".into()),
+                artist: None,
+                cover_url: Some("https://cdn.example.com/orv.jpg".into()),
+                canonical_tags: vec!["action".into(), "fantasy".into()],
+                external_ids: ExternalIds {
+                    anilist: Some(119257),
+                    mal: Some(132214),
+                    ..Default::default()
+                },
+                source_bindings: vec![ExportSourceBinding {
+                    source_id: 9001,
+                    url: "/manga/orv".into(),
+                    source_name: Some("SourceEN".into()),
+                }],
+            }],
+            1_700_000_000_000,
+        )
+        .unwrap();
+
+        let decoded = decode_tachibk(&exported).unwrap();
+        assert_eq!(decoded.backup_manga.len(), 1);
+        assert_eq!(decoded.backup_manga[0].title, "Omniscient Reader");
+        assert_eq!(decoded.backup_sources.len(), 1);
+        assert_eq!(decoded.backup_manga[0].tracking.len(), 2);
+
+        let reimported = import_tachibk(&decoded, "dev-back", 1_700_000_100_000);
+        assert_eq!(reimported.works.len(), 1);
+        assert_eq!(reimported.works[0].external_ids.anilist, Some(119257));
+        assert_eq!(reimported.works[0].external_ids.mal, Some(132214));
+        assert!(reimported.works[0].canonical_tags.contains("action"));
     }
 }
