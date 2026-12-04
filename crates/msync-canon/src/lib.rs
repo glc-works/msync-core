@@ -1,10 +1,12 @@
 //! Canonical manga identity, tag normalization, property normalization, and chapter number
 //! normalization shared across all MSync platforms.
 
+pub mod catalog;
 pub mod chapter;
 pub mod tags;
 pub mod work;
 
+pub use catalog::{AnchorCatalogEntry, AnchorCatalogSnapshot};
 pub use chapter::{ChapterNumberNormalizer, NormalizedChapterNumber};
 pub use tags::{CanonicalTag, CanonicalTagRef, TagNormalizer};
 pub use work::{

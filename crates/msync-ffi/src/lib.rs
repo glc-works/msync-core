@@ -7,8 +7,8 @@
 use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine;
 use msync_canon::{
-    CanonicalTag, CanonicalWork, ChapterNumberNormalizer, ExternalIds, MatchDecision,
-    SourceBinding, TagNormalizer, WorkMatcher,
+    AnchorCatalogSnapshot, CanonicalTag, CanonicalWork, ChapterNumberNormalizer, ExternalIds,
+    MatchDecision, SourceBinding, TagNormalizer, WorkMatcher,
 };
 use msync_engine::{
     merge::compact_operations, parse_s3_list_objects_keys, parse_webdav_propfind_hrefs,
@@ -158,6 +158,31 @@ pub fn match_canonical_work_json(request_json: &str) -> String {
             },
         };
         Ok(resp)
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct EnrichCatalogRequest {
+    works: Vec<CanonicalWork>,
+    catalog: AnchorCatalogSnapshot,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct EnrichCatalogResponse {
+    enriched_count: usize,
+    works: Vec<CanonicalWork>,
+}
+
+pub fn enrich_works_from_catalog_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let mut req: EnrichCatalogRequest = serde_json::from_str(request_json)?;
+        let enriched_count = req.catalog.enrich_works(&mut req.works);
+        Ok(EnrichCatalogResponse {
+            enriched_count,
+            works: req.works,
+        })
     })())
 }
 
@@ -663,6 +688,22 @@ pub extern "C" fn msync_parse_chapter_number(
         None
     };
     into_c_string(parse_chapter_number_json(input, explicit))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_match_canonical_work(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(match_canonical_work_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_enrich_works_from_catalog(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(enrich_works_from_catalog_json(input))
 }
 
 #[cfg(test)]

@@ -23,6 +23,11 @@ pub fn match_canonical_work(request_json: &str) -> String {
 }
 
 #[wasm_bindgen]
+pub fn enrich_works_from_catalog(request_json: &str) -> String {
+    msync_ffi::enrich_works_from_catalog_json(request_json)
+}
+
+#[wasm_bindgen]
 pub fn encode_sync_ops_gzip_base64(ops_json: &str) -> String {
     msync_ffi::encode_sync_ops_gzip_base64(ops_json)
 }
