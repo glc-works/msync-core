@@ -10,6 +10,8 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 msync-ffi = { path = "../msync-ffi" }
+msync-migrate = { path = "../msync-migrate" }
+serde_json.workspace = true
 wasm-bindgen.workspace = true
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]

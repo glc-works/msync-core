@@ -260,10 +260,9 @@ struct TachibkImportSummary {
     imported_history_count: usize,
 }
 
-pub fn import_tachibk_base64_json(tachibk_base64: &str, device_id: &str, now_ms: i64) -> String {
+pub fn import_tachibk_bytes_json(raw: &[u8], device_id: &str, now_ms: i64) -> String {
     to_envelope_json((|| {
-        let raw = BASE64.decode(tachibk_base64.trim())?;
-        let backup = decode_tachibk(&raw)?;
+        let backup = decode_tachibk(raw)?;
         let res = import_tachibk(&backup, device_id, now_ms);
         Ok(TachibkImportSummary {
             works: res.works,
@@ -274,6 +273,13 @@ pub fn import_tachibk_base64_json(tachibk_base64: &str, device_id: &str, now_ms:
             imported_history_count: res.imported_history_count,
         })
     })())
+}
+
+pub fn import_tachibk_base64_json(tachibk_base64: &str, device_id: &str, now_ms: i64) -> String {
+    match BASE64.decode(tachibk_base64.trim()) {
+        Ok(raw) => import_tachibk_bytes_json(&raw, device_id, now_ms),
+        Err(err) => to_envelope_json::<TachibkImportSummary>(Err(FfiError::Base64(err))),
+    }
 }
 
 #[derive(Debug, Deserialize)]

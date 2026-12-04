@@ -76,3 +76,22 @@ pub fn encrypt_e2e_payload_base64(secret: &str, salt_hex: &str, plaintext_base64
 pub fn decrypt_e2e_payload_base64(secret: &str, salt_hex: &str, envelope_base64: &str) -> String {
     msync_ffi::decrypt_e2e_payload_base64(secret, salt_hex, envelope_base64)
 }
+
+#[wasm_bindgen]
+pub fn import_tachibk_bytes(bytes: &[u8], device_id: &str, now_ms: f64) -> String {
+    msync_ffi::import_tachibk_bytes_json(bytes, device_id, now_ms as i64)
+}
+
+#[wasm_bindgen]
+pub fn inspect_cbz_bytes(bytes: &[u8]) -> String {
+    match msync_migrate::inspect_cbz_bytes(bytes) {
+        Ok(info) => serde_json::json!({ "ok": true, "data": info }).to_string(),
+        Err(err) => serde_json::json!({ "ok": false, "error": err.to_string() }).to_string(),
+    }
+}
+
+#[wasm_bindgen]
+pub fn read_cbz_entry_bytes(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, JsValue> {
+    msync_migrate::read_cbz_entry_bytes(bytes, entry_name)
+        .map_err(|err| JsValue::from_str(&err.to_string()))
+}

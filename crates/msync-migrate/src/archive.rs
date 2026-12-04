@@ -262,6 +262,77 @@ pub fn compact_loose_folder_to_cbz(
     })
 }
 
+/// Summary of an in-memory `.cbz` archive (used by Browser/WASM and memory-backed readers).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CbzInspection {
+    pub pages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub meta: Option<ChapterArchiveMeta>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub comic_info_xml: Option<String>,
+}
+
+/// Inspect an in-memory `.cbz` byte buffer, naturally sorting image pages and extracting
+/// optional `msync.json` and `ComicInfo.xml` metadata.
+pub fn inspect_cbz_bytes(bytes: &[u8]) -> Result<CbzInspection, ArchiveError> {
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = ZipArchive::new(cursor)?;
+    let mut pages = Vec::new();
+    let mut meta = None;
+    let mut comic_info_xml = None;
+
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i)?;
+        if entry.is_dir() {
+            continue;
+        }
+        let name = entry.name().to_string();
+        let file_name = Path::new(&name)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&name);
+        if file_name.eq_ignore_ascii_case("msync.json") {
+            let mut buf = Vec::new();
+            if entry.read_to_end(&mut buf).is_ok() {
+                meta = serde_json::from_slice(&buf).ok();
+            }
+            continue;
+        }
+        if file_name.eq_ignore_ascii_case("comicinfo.xml") {
+            let mut text = String::new();
+            if entry.read_to_string(&mut text).is_ok() {
+                comic_info_xml = Some(text);
+            }
+            continue;
+        }
+        if is_image_name(&name) {
+            pages.push(name);
+        }
+    }
+
+    pages.sort_by(|a, b| natural_cmp(a, b));
+    if pages.is_empty() {
+        return Err(ArchiveError::EmptyChapter("<memory cbz>".into()));
+    }
+
+    Ok(CbzInspection {
+        pages,
+        meta,
+        comic_info_xml,
+    })
+}
+
+/// Read a specific entry's raw bytes from an in-memory `.cbz` archive.
+pub fn read_cbz_entry_bytes(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, ArchiveError> {
+    let cursor = std::io::Cursor::new(bytes);
+    let mut archive = ZipArchive::new(cursor)?;
+    let mut entry = archive.by_name(entry_name)?;
+    let mut buf = Vec::with_capacity(entry.size() as usize);
+    entry.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
 fn build_comic_info_xml(meta: &ChapterArchiveMeta) -> String {
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n");
     if let Some(ref s) = meta.series_title {
@@ -407,6 +478,29 @@ mod tests {
         assert_eq!(
             cbz.metadata().unwrap().work_id.as_deref(),
             Some("msw_01J9X")
+        );
+
+        // 4. Verify in-memory CBZ helpers (used by Browser/WASM)
+        let raw_cbz = fs::read(&target_cbz).unwrap();
+        let inspected = inspect_cbz_bytes(&raw_cbz).unwrap();
+        assert_eq!(inspected.pages.len(), 3);
+        assert_eq!(inspected.pages[0], "0001.jpg");
+        assert_eq!(inspected.pages[2], "0003.jpg");
+        assert_eq!(
+            inspected
+                .meta
+                .as_ref()
+                .and_then(|m| m.series_title.as_deref()),
+            Some("Solo Leveling")
+        );
+        assert!(inspected
+            .comic_info_xml
+            .as_deref()
+            .unwrap()
+            .contains("<Series>Solo Leveling</Series>"));
+        assert_eq!(
+            read_cbz_entry_bytes(&raw_cbz, &inspected.pages[1]).unwrap(),
+            b"page-two"
         );
 
         let _ = fs::remove_dir_all(&root);

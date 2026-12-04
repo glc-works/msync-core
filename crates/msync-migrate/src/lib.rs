@@ -7,8 +7,8 @@ pub mod archive;
 pub mod tachibk;
 
 pub use archive::{
-    compact_loose_folder_to_cbz, ArchiveError, ChapterArchiveMeta, CompactionResult,
-    OfflineChapterArchive,
+    compact_loose_folder_to_cbz, inspect_cbz_bytes, read_cbz_entry_bytes, ArchiveError,
+    CbzInspection, ChapterArchiveMeta, CompactionResult, OfflineChapterArchive,
 };
 pub use tachibk::{
     decode_tachibk, encode_tachibk, import_tachibk, Backup, BackupCategory, BackupChapter,
