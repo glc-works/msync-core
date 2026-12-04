@@ -756,14 +756,21 @@ mod tests {
         let c_plain = CString::new(plain_b64.clone()).unwrap();
         let c_empty = CString::new("").unwrap();
         let enc_ptr = msync_encrypt_e2e_mse2_base64(c_sec.as_ptr(), c_plain.as_ptr());
-        let enc_json = unsafe { CStr::from_ptr(enc_ptr) }.to_str().unwrap().to_string();
+        let enc_json = unsafe { CStr::from_ptr(enc_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
         unsafe { msync_free_string(enc_ptr) };
         let enc_val: serde_json::Value = serde_json::from_str(&enc_json).unwrap();
         assert_eq!(enc_val["ok"], true);
 
         let c_env = CString::new(enc_val["data"].as_str().unwrap()).unwrap();
-        let dec_ptr = msync_decrypt_e2e_payload_base64(c_sec.as_ptr(), c_empty.as_ptr(), c_env.as_ptr());
-        let dec_json = unsafe { CStr::from_ptr(dec_ptr) }.to_str().unwrap().to_string();
+        let dec_ptr =
+            msync_decrypt_e2e_payload_base64(c_sec.as_ptr(), c_empty.as_ptr(), c_env.as_ptr());
+        let dec_json = unsafe { CStr::from_ptr(dec_ptr) }
+            .to_str()
+            .unwrap()
+            .to_string();
         unsafe { msync_free_string(dec_ptr) };
         let dec_val: serde_json::Value = serde_json::from_str(&dec_json).unwrap();
         assert_eq!(dec_val["ok"], true);
