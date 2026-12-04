@@ -1,0 +1,16 @@
+[package]
+name = "msync-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "msync"
+path = "src/main.rs"
+
+[dependencies]
+msync-canon = { path = "../msync-canon" }
+msync-migrate = { path = "../msync-migrate" }
+msync-profile = { path = "../msync-profile" }
+serde_json.workspace = true

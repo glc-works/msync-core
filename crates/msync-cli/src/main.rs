@@ -1,0 +1,316 @@
+//! Native Desktop CLI (`msync`) for Linux, macOS, and Windows:
+//! - `msync compact <downloads-dir> [--delete-source]` — crash-safe atomic compaction of Mihon
+//!   loose chapter folders into `.cbz` archives with `ComicInfo.xml` + `msync.json`.
+//! - `msync migrate import <backup.tachibk> [--out works.json]` — import `.tachibk` to CanonicalWork JSON.
+//! - `msync migrate export <works.json> --out <out.tachibk>` — export works JSON to `.tachibk`.
+//! - `msync e2e encrypt <in> --passphrase <secret> --out <out.mse2>` — encrypt file in cross-platform MSE2 format.
+//! - `msync e2e decrypt <in.mse2> --passphrase <secret> --out <out>` — decrypt MSE2 file.
+//! - `msync tag <raw-tag>` / `msync chapter <name>` — normalize EN/ID/romaji tags & chapter numbers.
+
+use msync_canon::{ChapterNumberNormalizer, TagNormalizer};
+use msync_migrate::{
+    compact_loose_folder_to_cbz, decode_tachibk, export_works_to_tachibk, import_tachibk,
+    ChapterArchiveMeta, ExportWorkInput,
+};
+use msync_profile::{decrypt_sync_payload_mse2, encrypt_sync_payload_mse2};
+use std::env;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+const IMAGE_EXTS: &[&str] = &["jpg", "jpeg", "png", "webp", "gif", "avif", "bmp"];
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn is_image_file(path: &Path) -> bool {
+    path.is_file()
+        && path
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|ext| IMAGE_EXTS.contains(&ext.to_ascii_lowercase().as_str()))
+}
+
+/// Discovers leaf directories containing loose chapter images under `root` (e.g., Mihon downloads
+/// laid out as `<Source>/<Manga>/<Chapter>/001.jpg...`) and compacts each into `<Chapter>.cbz`.
+pub fn compact_downloads_tree(
+    root: &Path,
+    delete_source: bool,
+) -> Result<Vec<(PathBuf, usize)>, String> {
+    let mut chapter_dirs = Vec::new();
+    collect_loose_chapter_dirs(root, &mut chapter_dirs)?;
+    chapter_dirs.sort();
+
+    let mut results = Vec::new();
+    for dir in chapter_dirs {
+        let chapter_title = dir
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("Chapter")
+            .to_string();
+        let series_title = dir
+            .parent()
+            .and_then(|p| p.file_name())
+            .and_then(|n| n.to_str())
+            .map(|s| s.to_string());
+        let parsed_ch = ChapterNumberNormalizer::parse(&chapter_title, None);
+
+        let mut target_cbz = dir.clone();
+        let cbz_name = format!("{chapter_title}.cbz");
+        target_cbz.set_file_name(cbz_name);
+        if target_cbz.exists() {
+            continue;
+        }
+
+        let meta = ChapterArchiveMeta {
+            work_id: None,
+            series_title,
+            chapter_title: Some(chapter_title),
+            chapter_number: parsed_ch.number,
+            source_id: None,
+            chapter_url: None,
+            canonical_tags: Vec::new(),
+        };
+
+        let compacted = compact_loose_folder_to_cbz(&dir, &target_cbz, Some(&meta), delete_source)
+            .map_err(|e| format!("Failed to compact {}: {e}", dir.display()))?;
+        results.push((compacted.cbz_path, compacted.page_count));
+    }
+    Ok(results)
+}
+
+fn collect_loose_chapter_dirs(dir: &Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let entries = fs::read_dir(dir).map_err(|e| format!("read_dir {}: {e}", dir.display()))?;
+    let mut has_images = false;
+    let mut subdirs = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| e.to_string())?;
+        let path = entry.path();
+        if path.is_dir() {
+            subdirs.push(path);
+        } else if is_image_file(&path) {
+            has_images = true;
+        }
+    }
+    if has_images {
+        out.push(dir.to_path_buf());
+    }
+    for sub in subdirs {
+        collect_loose_chapter_dirs(&sub, out)?;
+    }
+    Ok(())
+}
+
+fn flag_value(args: &[String], flag: &str) -> Option<String> {
+    args.windows(2).find(|w| w[0] == flag).map(|w| w[1].clone())
+}
+
+fn print_usage() {
+    eprintln!(
+        "MSync Desktop CLI v{}\n\
+         Usage:\n  \
+           msync compact <downloads-dir> [--delete-source]\n  \
+           msync migrate import <backup.tachibk> [--out <works.json>]\n  \
+           msync migrate export <works.json> --out <backup.tachibk>\n  \
+           msync e2e encrypt <input> --passphrase <secret> --out <output.mse2>\n  \
+           msync e2e decrypt <input.mse2> --passphrase <secret> --out <output>\n  \
+           msync tag <raw-tag>\n  \
+           msync chapter <chapter-name>",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn run(args: &[String]) -> Result<(), String> {
+    if args.is_empty() {
+        print_usage();
+        return Err("Missing command".into());
+    }
+    match args[0].as_str() {
+        "compact" => {
+            let dir = args.get(1).ok_or_else(|| {
+                "Usage: msync compact <downloads-dir> [--delete-source]".to_string()
+            })?;
+            let delete_source = args.iter().any(|a| a == "--delete-source");
+            let compacted = compact_downloads_tree(Path::new(dir), delete_source)?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&serde_json::json!({
+                    "compactedChapters": compacted.len(),
+                    "deletedSourceFolders": delete_source,
+                    "archives": compacted.iter().map(|(p, n)| serde_json::json!({
+                        "path": p.display().to_string(),
+                        "pages": n,
+                    })).collect::<Vec<_>>(),
+                }))
+                .map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "migrate" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "import" => {
+                    let input = args.get(2).ok_or_else(|| {
+                        "Usage: msync migrate import <backup.tachibk> [--out <works.json>]"
+                            .to_string()
+                    })?;
+                    let raw =
+                        fs::read(input).map_err(|e| format!("Failed reading {input}: {e}"))?;
+                    let backup = decode_tachibk(&raw).map_err(|e| e.to_string())?;
+                    let imported = import_tachibk(&backup, "msync-cli", now_ms());
+                    let summary = serde_json::json!({
+                        "importedMangaCount": imported.imported_manga_count,
+                        "importedCategoryCount": imported.imported_category_count,
+                        "importedChapterProgressCount": imported.imported_chapter_progress_count,
+                        "importedHistoryCount": imported.imported_history_count,
+                        "works": imported.works,
+                    });
+                    let pretty =
+                        serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?;
+                    if let Some(out_path) = flag_value(args, "--out") {
+                        fs::write(&out_path, &pretty)
+                            .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+                        println!(
+                            "Wrote {} canonical works to {out_path}",
+                            imported.works.len()
+                        );
+                    } else {
+                        println!("{pretty}");
+                    }
+                    Ok(())
+                }
+                "export" => {
+                    let input = args.get(2).ok_or_else(|| {
+                        "Usage: msync migrate export <works.json> --out <out.tachibk>".to_string()
+                    })?;
+                    let out_path = flag_value(args, "--out")
+                        .ok_or_else(|| "Missing --out <out.tachibk>".to_string())?;
+                    let text = fs::read_to_string(input)
+                        .map_err(|e| format!("Failed reading {input}: {e}"))?;
+                    let works: Vec<ExportWorkInput> = serde_json::from_str(&text)
+                        .map_err(|e| format!("Invalid works JSON: {e}"))?;
+                    let bytes =
+                        export_works_to_tachibk(&works, now_ms()).map_err(|e| e.to_string())?;
+                    fs::write(&out_path, &bytes)
+                        .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+                    println!(
+                        "Exported {} works to {out_path} ({} bytes)",
+                        works.len(),
+                        bytes.len()
+                    );
+                    Ok(())
+                }
+                _ => Err("Unknown migrate subcommand (expected 'import' or 'export')".into()),
+            }
+        }
+        "e2e" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            let input = args.get(2).ok_or_else(|| {
+                "Usage: msync e2e <encrypt|decrypt> <in> --passphrase <secret> --out <out>"
+                    .to_string()
+            })?;
+            let passphrase = flag_value(args, "--passphrase")
+                .ok_or_else(|| "Missing --passphrase <secret>".to_string())?;
+            let out_path =
+                flag_value(args, "--out").ok_or_else(|| "Missing --out <path>".to_string())?;
+            let raw = fs::read(input).map_err(|e| format!("Failed reading {input}: {e}"))?;
+            let out_bytes = match sub {
+                "encrypt" => {
+                    encrypt_sync_payload_mse2(&passphrase, &raw).map_err(|e| e.to_string())?
+                }
+                "decrypt" => {
+                    decrypt_sync_payload_mse2(&passphrase, &raw).map_err(|e| e.to_string())?
+                }
+                _ => return Err("Unknown e2e subcommand (expected 'encrypt' or 'decrypt')".into()),
+            };
+            fs::write(&out_path, &out_bytes)
+                .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+            println!("Wrote {} bytes to {out_path}", out_bytes.len());
+            Ok(())
+        }
+        "tag" => {
+            let raw = args
+                .get(1)
+                .ok_or_else(|| "Usage: msync tag <raw-tag>".to_string())?;
+            let out = TagNormalizer::canonicalize(raw);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "chapter" => {
+            let raw = args
+                .get(1)
+                .ok_or_else(|| "Usage: msync chapter <chapter-name>".to_string())?;
+            let out = ChapterNumberNormalizer::parse(raw, None);
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        "-h" | "--help" | "help" => {
+            print_usage();
+            Ok(())
+        }
+        other => Err(format!("Unknown command: {other}")),
+    }
+}
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    match run(&args) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("error: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use msync_migrate::inspect_cbz_bytes;
+
+    #[test]
+    fn compacts_mihon_downloads_tree_into_valid_cbz_with_comicinfo() {
+        let tmp = env::temp_dir().join(format!("msync_cli_test_{}", now_ms()));
+        let ch_dir = tmp.join("MangaDex").join("Solo Leveling").join("Ch. 12.5");
+        fs::create_dir_all(&ch_dir).unwrap();
+        fs::write(ch_dir.join("2.jpg"), b"page-two-bytes").unwrap();
+        fs::write(ch_dir.join("1.jpg"), b"page-one-bytes").unwrap();
+
+        let compacted = compact_downloads_tree(&tmp, false).unwrap();
+        assert_eq!(compacted.len(), 1);
+        assert_eq!(compacted[0].1, 2);
+
+        let cbz_bytes = fs::read(&compacted[0].0).unwrap();
+        let inspected = inspect_cbz_bytes(&cbz_bytes).unwrap();
+        assert_eq!(inspected.pages, vec!["0001.jpg", "0002.jpg"]);
+        assert_eq!(
+            inspected
+                .meta
+                .as_ref()
+                .and_then(|m| m.series_title.as_deref()),
+            Some("Solo Leveling")
+        );
+        assert_eq!(
+            inspected.meta.as_ref().and_then(|m| m.chapter_number),
+            Some(12.5)
+        );
+        assert!(inspected
+            .comic_info_xml
+            .as_deref()
+            .unwrap_or("")
+            .contains("<Series>Solo Leveling</Series>"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

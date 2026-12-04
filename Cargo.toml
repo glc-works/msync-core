@@ -7,6 +7,7 @@ members = [
     "crates/msync-profile",
     "crates/msync-ffi",
     "crates/msync-wasm",
+    "crates/msync-cli",
 ]
 resolver = "2"
 

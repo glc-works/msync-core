@@ -333,6 +333,54 @@ pub fn read_cbz_entry_bytes(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, A
     Ok(buf)
 }
 
+/// Packs in-memory loose chapter image pages into a standard `.cbz` archive containing
+/// zero-padded naturally sorted images plus `ComicInfo.xml` and `msync.json` metadata.
+pub fn pack_images_to_cbz_bytes(
+    pages: &[(String, Vec<u8>)],
+    meta: &ChapterArchiveMeta,
+) -> Result<Vec<u8>, ArchiveError> {
+    let mut sorted: Vec<&(String, Vec<u8>)> = pages
+        .iter()
+        .filter(|(name, data)| !data.is_empty() && is_image_name(name))
+        .collect();
+    if sorted.is_empty() {
+        return Err(ArchiveError::EmptyChapter("<memory loose folder>".into()));
+    }
+    sorted.sort_by(|a, b| natural_cmp(&a.0, &b.0));
+
+    let mut out = Vec::new();
+    {
+        let mut writer = ZipWriter::new(std::io::Cursor::new(&mut out));
+        let stored_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let deflated_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        for (idx, (orig_name, data)) in sorted.iter().enumerate() {
+            let ext = Path::new(orig_name)
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.to_ascii_lowercase())
+                .unwrap_or_else(|| "jpg".to_string());
+            let entry_name = format!("{:04}.{}", idx + 1, ext);
+            writer.start_file(entry_name, stored_opts)?;
+            writer.write_all(data)?;
+        }
+
+        let comic_info = build_comic_info_xml(meta);
+        writer.start_file("ComicInfo.xml", deflated_opts)?;
+        writer.write_all(comic_info.as_bytes())?;
+
+        let msync_json = serde_json::to_vec_pretty(meta)
+            .map_err(|e| ArchiveError::Io(std::io::Error::other(e)))?;
+        writer.start_file("msync.json", deflated_opts)?;
+        writer.write_all(&msync_json)?;
+
+        writer.finish()?;
+    }
+    Ok(out)
+}
+
 fn build_comic_info_xml(meta: &ChapterArchiveMeta) -> String {
     let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n");
     if let Some(ref s) = meta.series_title {

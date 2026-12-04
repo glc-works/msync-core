@@ -113,3 +113,28 @@ pub fn export_tachibk_bytes(works_json: &str, now_ms: f64) -> Result<Vec<u8>, Js
 pub fn encrypt_e2e_mse2_base64(secret: &str, plaintext_base64: &str) -> String {
     msync_ffi::encrypt_e2e_mse2_base64(secret, plaintext_base64)
 }
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PackCbzPageInput {
+    name: String,
+    data_base64: String,
+}
+
+#[wasm_bindgen]
+pub fn pack_cbz_bytes(pages_json: &str, meta_json: &str) -> Result<Vec<u8>, JsValue> {
+    use base64::Engine;
+    let raw_pages: Vec<PackCbzPageInput> = serde_json::from_str(pages_json)
+        .map_err(|err| JsValue::from_str(&format!("Invalid pages JSON: {err}")))?;
+    let meta: msync_migrate::ChapterArchiveMeta = serde_json::from_str(meta_json)
+        .map_err(|err| JsValue::from_str(&format!("Invalid meta JSON: {err}")))?;
+    let mut pages = Vec::with_capacity(raw_pages.len());
+    for page in raw_pages {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(page.data_base64.trim())
+            .map_err(|err| JsValue::from_str(&format!("Invalid page base64: {err}")))?;
+        pages.push((page.name, bytes));
+    }
+    msync_migrate::pack_images_to_cbz_bytes(&pages, &meta)
+        .map_err(|err| JsValue::from_str(&err.to_string()))
+}
