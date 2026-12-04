@@ -1,0 +1,414 @@
+use serde::{Deserialize, Serialize};
+use std::cmp::Ordering;
+use std::fs::{self, File};
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use thiserror::Error;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipArchive, ZipWriter};
+
+const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "avif", "gif", "jxl", "bmp"];
+
+#[derive(Debug, Error)]
+pub enum ArchiveError {
+    #[error("Archive I/O error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("ZIP/CBZ error: {0}")]
+    Zip(#[from] zip::result::ZipError),
+    #[error("JSON metadata error: {0}")]
+    Json(#[from] serde_json::Error),
+    #[error("No readable image pages found in {0}")]
+    EmptyChapter(String),
+    #[error("CBZ verification failed: expected {expected} image entries, found {actual}")]
+    VerificationMismatch { expected: usize, actual: usize },
+}
+
+/// Optional MSync metadata embedded as `msync.json` inside newly created `.cbz` archives
+/// alongside standard `ComicInfo.xml` so chapters remain portable across any comic reader.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ChapterArchiveMeta {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub series_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_number: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_id: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapter_url: Option<String>,
+    #[serde(default)]
+    pub canonical_tags: Vec<String>,
+}
+
+/// Zero-copy dual-read offline chapter archive supporting BOTH:
+/// 1. Existing Mihon loose-image chapter folders (`<Source>/<Manga>/<Chapter>/001.jpg...`)
+/// 2. Standard `.cbz` archives (with optional `ComicInfo.xml` and `msync.json`)
+pub enum OfflineChapterArchive {
+    LooseDir {
+        root: PathBuf,
+        pages: Vec<PathBuf>,
+        meta: Option<ChapterArchiveMeta>,
+    },
+    Cbz {
+        path: PathBuf,
+        page_entries: Vec<String>,
+        meta: Option<ChapterArchiveMeta>,
+    },
+}
+
+impl OfflineChapterArchive {
+    pub fn open(path: &Path) -> Result<Self, ArchiveError> {
+        if path.is_dir() {
+            let mut pages = Vec::new();
+            let mut meta = None;
+            for entry in fs::read_dir(path)? {
+                let entry = entry?;
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                if p.file_name().and_then(|n| n.to_str()) == Some("msync.json") {
+                    if let Ok(raw) = fs::read(&p) {
+                        meta = serde_json::from_slice(&raw).ok();
+                    }
+                    continue;
+                }
+                if is_image_path(&p) {
+                    pages.push(p);
+                }
+            }
+            pages.sort_by(|a, b| {
+                let na = a.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                let nb = b.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                natural_cmp(na, nb)
+            });
+            if pages.is_empty() {
+                return Err(ArchiveError::EmptyChapter(path.display().to_string()));
+            }
+            Ok(Self::LooseDir {
+                root: path.to_path_buf(),
+                pages,
+                meta,
+            })
+        } else {
+            let file = File::open(path)?;
+            let mut archive = ZipArchive::new(file)?;
+            let mut page_entries = Vec::new();
+            let mut meta = None;
+            for i in 0..archive.len() {
+                let mut entry = archive.by_index(i)?;
+                if entry.is_dir() {
+                    continue;
+                }
+                let name = entry.name().to_string();
+                if name.eq_ignore_ascii_case("msync.json") {
+                    let mut buf = Vec::new();
+                    if entry.read_to_end(&mut buf).is_ok() {
+                        meta = serde_json::from_slice(&buf).ok();
+                    }
+                    continue;
+                }
+                if is_image_name(&name) {
+                    page_entries.push(name);
+                }
+            }
+            page_entries.sort_by(|a, b| natural_cmp(a, b));
+            if page_entries.is_empty() {
+                return Err(ArchiveError::EmptyChapter(path.display().to_string()));
+            }
+            Ok(Self::Cbz {
+                path: path.to_path_buf(),
+                page_entries,
+                meta,
+            })
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        match self {
+            Self::LooseDir { pages, .. } => pages.len(),
+            Self::Cbz { page_entries, .. } => page_entries.len(),
+        }
+    }
+
+    pub fn metadata(&self) -> Option<&ChapterArchiveMeta> {
+        match self {
+            Self::LooseDir { meta, .. } | Self::Cbz { meta, .. } => meta.as_ref(),
+        }
+    }
+
+    pub fn read_page(&self, index: usize) -> Result<Vec<u8>, ArchiveError> {
+        match self {
+            Self::LooseDir { pages, .. } => {
+                let path = pages.get(index).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "page index out of bounds")
+                })?;
+                Ok(fs::read(path)?)
+            }
+            Self::Cbz {
+                path, page_entries, ..
+            } => {
+                let name = page_entries.get(index).ok_or_else(|| {
+                    std::io::Error::new(std::io::ErrorKind::NotFound, "page index out of bounds")
+                })?;
+                let file = File::open(path)?;
+                let mut archive = ZipArchive::new(file)?;
+                let mut entry = archive.by_name(name)?;
+                let mut buf = Vec::with_capacity(entry.size() as usize);
+                entry.read_to_end(&mut buf)?;
+                Ok(buf)
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CompactionResult {
+    pub cbz_path: PathBuf,
+    pub page_count: usize,
+    pub deleted_source_dir: bool,
+}
+
+/// Crash-safe atomic compactor that packs a Mihon loose-image chapter folder into a standard
+/// `.cbz` archive (`ComicInfo.xml` + `msync.json` + stored images):
+/// 1. Writes to `<target>.cbz.part`
+/// 2. Re-opens and verifies every image entry & CRC
+/// 3. Atomically renames `.cbz.part` -> `.cbz`
+/// 4. Optionally deletes the loose folder ONLY after verified rename
+pub fn compact_loose_folder_to_cbz(
+    loose_dir: &Path,
+    target_cbz: &Path,
+    meta: Option<&ChapterArchiveMeta>,
+    delete_source_after_verify: bool,
+) -> Result<CompactionResult, ArchiveError> {
+    let source = OfflineChapterArchive::open(loose_dir)?;
+    let expected_pages = source.page_count();
+
+    let mut part_os = target_cbz.as_os_str().to_os_string();
+    part_os.push(".part");
+    let part_path = PathBuf::from(part_os);
+
+    if let Some(parent) = target_cbz.parent() {
+        fs::create_dir_all(parent)?;
+    }
+
+    let write_result = (|| -> Result<(), ArchiveError> {
+        let file = File::create(&part_path)?;
+        let mut zip = ZipWriter::new(file);
+        // Images (JPEG/PNG/WebP/AVIF) are already compressed; Stored avoids wasted CPU & enables fast seeking.
+        let image_opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+        let text_opts =
+            SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+
+        if let OfflineChapterArchive::LooseDir { ref pages, .. } = source {
+            for (idx, page_path) in pages.iter().enumerate() {
+                let ext = page_path
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("jpg");
+                let entry_name = format!("{:04}.{}", idx + 1, ext.to_lowercase());
+                let bytes = fs::read(page_path)?;
+                zip.start_file(entry_name, image_opts)?;
+                zip.write_all(&bytes)?;
+            }
+        }
+
+        if let Some(m) = meta {
+            zip.start_file("ComicInfo.xml", text_opts)?;
+            zip.write_all(build_comic_info_xml(m).as_bytes())?;
+
+            zip.start_file("msync.json", text_opts)?;
+            zip.write_all(&serde_json::to_vec_pretty(m)?)?;
+        }
+
+        zip.finish()?;
+        Ok(())
+    })();
+
+    if let Err(err) = write_result {
+        let _ = fs::remove_file(&part_path);
+        return Err(err);
+    }
+
+    // Verify written archive integrity & page count before replacing target or deleting source.
+    let verified = OfflineChapterArchive::open(&part_path)?;
+    if verified.page_count() != expected_pages {
+        let _ = fs::remove_file(&part_path);
+        return Err(ArchiveError::VerificationMismatch {
+            expected: expected_pages,
+            actual: verified.page_count(),
+        });
+    }
+    for i in 0..expected_pages {
+        let _ = verified.read_page(i)?;
+    }
+
+    fs::rename(&part_path, target_cbz)?;
+
+    let mut deleted = false;
+    if delete_source_after_verify {
+        fs::remove_dir_all(loose_dir)?;
+        deleted = true;
+    }
+
+    Ok(CompactionResult {
+        cbz_path: target_cbz.to_path_buf(),
+        page_count: expected_pages,
+        deleted_source_dir: deleted,
+    })
+}
+
+fn build_comic_info_xml(meta: &ChapterArchiveMeta) -> String {
+    let mut xml = String::from("<?xml version=\"1.0\" encoding=\"utf-8\"?>\n<ComicInfo>\n");
+    if let Some(ref s) = meta.series_title {
+        xml.push_str(&format!("  <Series>{}</Series>\n", escape_xml(s)));
+    }
+    if let Some(ref t) = meta.chapter_title {
+        xml.push_str(&format!("  <Title>{}</Title>\n", escape_xml(t)));
+    }
+    if let Some(n) = meta.chapter_number {
+        xml.push_str(&format!("  <Number>{n}</Number>\n"));
+    }
+    if !meta.canonical_tags.is_empty() {
+        xml.push_str(&format!(
+            "  <Tags>{}</Tags>\n",
+            escape_xml(&meta.canonical_tags.join(", "))
+        ));
+    }
+    xml.push_str("</ComicInfo>\n");
+    xml
+}
+
+fn escape_xml(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+fn is_image_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| IMAGE_EXTENSIONS.contains(&ext.to_lowercase().as_str()))
+}
+
+fn is_image_name(name: &str) -> bool {
+    is_image_path(Path::new(name))
+}
+
+/// Natural alphanumeric sort so `2.jpg` comes before `10.jpg` in loose Mihon folders and CBZ archives.
+fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ia = a.chars().peekable();
+    let mut ib = b.chars().peekable();
+    loop {
+        match (ia.peek(), ib.peek()) {
+            (None, None) => return Ordering::Equal,
+            (None, Some(_)) => return Ordering::Less,
+            (Some(_), None) => return Ordering::Greater,
+            (Some(&ca), Some(&cb)) if ca.is_ascii_digit() && cb.is_ascii_digit() => {
+                let mut na = String::new();
+                while let Some(&c) = ia.peek() {
+                    if c.is_ascii_digit() {
+                        na.push(c);
+                        ia.next();
+                    } else {
+                        break;
+                    }
+                }
+                let mut nb = String::new();
+                while let Some(&c) = ib.peek() {
+                    if c.is_ascii_digit() {
+                        nb.push(c);
+                        ib.next();
+                    } else {
+                        break;
+                    }
+                }
+                let pa = na.parse::<u128>().unwrap_or(0);
+                let pb = nb.parse::<u128>().unwrap_or(0);
+                match pa.cmp(&pb) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            }
+            (Some(_), Some(_)) => {
+                let ca = ia.next().unwrap().to_ascii_lowercase();
+                let cb = ib.next().unwrap().to_ascii_lowercase();
+                match ca.cmp(&cb) {
+                    Ordering::Equal => {}
+                    ord => return ord,
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_test_dir(prefix: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("{prefix}_{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn dual_read_supports_mihon_loose_folder_and_atomic_cbz_compaction() {
+        let root = temp_test_dir("msync_cbz_test");
+        let loose_dir = root.join("Ch_42");
+        fs::create_dir_all(&loose_dir).unwrap();
+
+        // Out-of-order numeric filenames to verify natural sort (2.jpg before 10.jpg)
+        fs::write(loose_dir.join("10.jpg"), b"page-ten").unwrap();
+        fs::write(loose_dir.join("2.jpg"), b"page-two").unwrap();
+        fs::write(loose_dir.join("1.jpg"), b"page-one").unwrap();
+
+        // 1. Zero-copy read of original Mihon loose folder
+        let loose = OfflineChapterArchive::open(&loose_dir).unwrap();
+        assert_eq!(loose.page_count(), 3);
+        assert_eq!(loose.read_page(0).unwrap(), b"page-one");
+        assert_eq!(loose.read_page(1).unwrap(), b"page-two");
+        assert_eq!(loose.read_page(2).unwrap(), b"page-ten");
+
+        // 2. Atomic compaction to CBZ with ComicInfo.xml + msync.json (keep source first)
+        let target_cbz = root.join("Ch_42.cbz");
+        let meta = ChapterArchiveMeta {
+            work_id: Some("msw_01J9X".into()),
+            series_title: Some("Solo Leveling".into()),
+            chapter_title: Some("Ch. 42".into()),
+            chapter_number: Some(42.0),
+            source_id: Some(1234),
+            chapter_url: Some("/ch/42".into()),
+            canonical_tags: vec!["action".into(), "manhwa".into()],
+        };
+        let compacted =
+            compact_loose_folder_to_cbz(&loose_dir, &target_cbz, Some(&meta), true).unwrap();
+        assert_eq!(compacted.page_count, 3);
+        assert!(compacted.deleted_source_dir);
+        assert!(!loose_dir.exists());
+        assert!(target_cbz.exists());
+
+        // 3. Read back via same OfflineChapterArchive API
+        let cbz = OfflineChapterArchive::open(&target_cbz).unwrap();
+        assert_eq!(cbz.page_count(), 3);
+        assert_eq!(cbz.read_page(0).unwrap(), b"page-one");
+        assert_eq!(cbz.read_page(2).unwrap(), b"page-ten");
+        assert_eq!(
+            cbz.metadata().unwrap().work_id.as_deref(),
+            Some("msw_01J9X")
+        );
+
+        let _ = fs::remove_dir_all(&root);
+    }
+}

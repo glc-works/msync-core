@@ -1,0 +1,17 @@
+//! Zero-friction migration from Mihon/Tachiyomi:
+//! - `.tachibk` (Gzip Protobuf) import & export with automatic `CanonicalWork` + `SyncOperation` generation
+//! - Zero-copy dual-read offline chapter reader supporting both Mihon loose-image folders and `.cbz` archives
+//! - Crash-safe atomic CBZ compactor with `ComicInfo.xml` + `msync.json` metadata embedding
+
+pub mod archive;
+pub mod tachibk;
+
+pub use archive::{
+    compact_loose_folder_to_cbz, ArchiveError, ChapterArchiveMeta, CompactionResult,
+    OfflineChapterArchive,
+};
+pub use tachibk::{
+    decode_tachibk, encode_tachibk, import_tachibk, Backup, BackupCategory, BackupChapter,
+    BackupExtensionStore, BackupHistory, BackupManga, BackupSource, BackupTracking,
+    TachibkImportResult, TachibkMigrationError,
+};

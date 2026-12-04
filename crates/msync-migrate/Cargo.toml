@@ -1,0 +1,16 @@
+[package]
+name = "msync-migrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+flate2.workspace = true
+msync-canon = { path = "../msync-canon" }
+msync-protocol = { path = "../msync-protocol" }
+prost.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+zip.workspace = true
