@@ -10,7 +10,7 @@
 use msync_canon::{AnchorCatalogSnapshot, CanonicalWork, ChapterNumberNormalizer, TagNormalizer};
 use msync_migrate::{
     compact_loose_folder_to_cbz, decode_tachibk, export_works_to_tachibk, import_tachibk,
-    ChapterArchiveMeta, ExportWorkInput,
+    scan_and_pair_downloads_dir, ChapterArchiveMeta, ExportWorkInput,
 };
 use msync_profile::{decrypt_sync_payload_mse2, encrypt_sync_payload_mse2};
 use std::env;
@@ -115,6 +115,7 @@ fn print_usage() {
         "MSync Desktop CLI v{}\n\
          Usage:\n  \
            msync compact <downloads-dir> [--delete-source]\n  \
+           msync pair <downloads-dir> --works <works.json> [--out <paired.json>]\n  \
            msync migrate import <backup.tachibk> [--out <works.json>]\n  \
            msync migrate export <works.json> --out <backup.tachibk>\n  \
            msync catalog enrich <works.json> --catalog <snapshot.json> [--out <enriched.json>]\n  \
@@ -150,6 +151,36 @@ fn run(args: &[String]) -> Result<(), String> {
                 }))
                 .map_err(|e| e.to_string())?
             );
+            Ok(())
+        }
+        "pair" => {
+            let dir = args.get(1).ok_or_else(|| {
+                "Usage: msync pair <downloads-dir> --works <works.json> [--out <paired.json>]"
+                    .to_string()
+            })?;
+            let works_path = flag_value(args, "--works")
+                .ok_or_else(|| "Missing --works <works.json>".to_string())?;
+            let works_raw = fs::read_to_string(&works_path)
+                .map_err(|e| format!("Failed reading {works_path}: {e}"))?;
+            let parsed_works: serde_json::Value =
+                serde_json::from_str(&works_raw).map_err(|e| format!("Invalid works JSON: {e}"))?;
+            let works: Vec<CanonicalWork> = if let Some(arr) = parsed_works.get("works") {
+                serde_json::from_value(arr.clone())
+                    .map_err(|e| format!("Invalid works field: {e}"))?
+            } else {
+                serde_json::from_value(parsed_works)
+                    .map_err(|e| format!("Invalid works array: {e}"))?
+            };
+            let paired =
+                scan_and_pair_downloads_dir(Path::new(dir), &works).map_err(|e| e.to_string())?;
+            let pretty = serde_json::to_string_pretty(&paired).map_err(|e| e.to_string())?;
+            if let Some(out_path) = flag_value(args, "--out") {
+                fs::write(&out_path, &pretty)
+                    .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+                println!("Paired {} download(s) -> {out_path}", paired.len());
+            } else {
+                println!("{pretty}");
+            }
             Ok(())
         }
         "migrate" => {

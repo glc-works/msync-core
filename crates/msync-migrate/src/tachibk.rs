@@ -233,6 +233,10 @@ pub fn import_tachibk(backup: &Backup, device_id: &str, now_ms: i64) -> TachibkI
             target_manga_meta: None,
             replace_old: None,
             migrated_chapters: None,
+            primary_work_id: None,
+            absorbed_work_id: None,
+            split_work_id: None,
+            split_title: None,
         }
     };
 

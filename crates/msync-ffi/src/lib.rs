@@ -16,7 +16,7 @@ use msync_engine::{
 };
 use msync_migrate::{
     decode_tachibk, export_works_to_tachibk, import_tachibk, inspect_cbz_bytes,
-    read_cbz_entry_bytes, ExportWorkInput,
+    pair_download_candidates, read_cbz_entry_bytes, DownloadCandidate, ExportWorkInput,
 };
 use msync_profile::{
     decrypt_sync_payload, derive_e2e_key, encrypt_sync_payload, NsfwPolicy, ProfileConfig,
@@ -183,6 +183,20 @@ pub fn enrich_works_from_catalog_json(request_json: &str) -> String {
             enriched_count,
             works: req.works,
         })
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PairDownloadsRequest {
+    candidates: Vec<DownloadCandidate>,
+    works: Vec<CanonicalWork>,
+}
+
+pub fn pair_downloads_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let req: PairDownloadsRequest = serde_json::from_str(request_json)?;
+        Ok(pair_download_candidates(&req.candidates, &req.works))
     })())
 }
 
@@ -704,6 +718,14 @@ pub extern "C" fn msync_enrich_works_from_catalog(request_json: *const c_char) -
         return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
     };
     into_c_string(enrich_works_from_catalog_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_pair_downloads(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(pair_downloads_json(input))
 }
 
 #[cfg(test)]

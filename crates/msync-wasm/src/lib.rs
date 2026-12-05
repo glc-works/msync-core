@@ -143,3 +143,8 @@ pub fn pack_cbz_bytes(pages_json: &str, meta_json: &str) -> Result<Vec<u8>, JsVa
     msync_migrate::pack_images_to_cbz_bytes(&pages, &meta)
         .map_err(|err| JsValue::from_str(&err.to_string()))
 }
+
+#[wasm_bindgen]
+pub fn pair_downloads(request_json: &str) -> String {
+    msync_ffi::pair_downloads_json(request_json)
+}

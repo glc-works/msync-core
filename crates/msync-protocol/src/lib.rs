@@ -45,6 +45,8 @@ pub enum SyncOpType {
     ExtensionStoreUpsert,
     ExtensionStoreDelete,
     MangaMigrated,
+    WorkMerge,
+    WorkSplit,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -189,6 +191,14 @@ pub struct SyncOperation {
     pub replace_old: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrated_chapters: Option<Vec<MigratedChapterState>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub primary_work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub absorbed_work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_work_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_title: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -358,10 +368,29 @@ mod tests {
             target_manga_meta: None,
             replace_old: None,
             migrated_chapters: None,
+            primary_work_id: None,
+            absorbed_work_id: None,
+            split_work_id: None,
+            split_title: None,
         };
 
         let gz = encode_ops_gzip(std::slice::from_ref(&op)).unwrap();
         let decoded = decode_ops_gzip(&gz).unwrap();
         assert_eq!(decoded, vec![op]);
+    }
+
+    #[test]
+    fn work_merge_and_split_ops_round_trip_wire_cleanly() {
+        let json = r#"[
+            {"opId":"wm-1","deviceId":"dev-a","seq":1,"timestamp":1000,"type":"WORK_MERGE","primaryWorkId":"msw_1","absorbedWorkId":"msw_2"},
+            {"opId":"ws-1","deviceId":"dev-a","seq":2,"timestamp":2000,"type":"WORK_SPLIT","primaryWorkId":"msw_1","absorbedWorkId":"msw_2","splitWorkId":"msw_2","splitTitle":"Split Title","manga":{"source":99,"url":"/m/2"}}
+        ]"#;
+        let ops: Vec<SyncOperation> = serde_json::from_str(json).unwrap();
+        assert_eq!(ops.len(), 2);
+        assert_eq!(ops[0].op_type, SyncOpType::WorkMerge);
+        assert_eq!(ops[1].op_type, SyncOpType::WorkSplit);
+        let gz = encode_ops_gzip(&ops).unwrap();
+        let decoded = decode_ops_gzip(&gz).unwrap();
+        assert_eq!(decoded, ops);
     }
 }

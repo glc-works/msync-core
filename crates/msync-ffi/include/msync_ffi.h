@@ -33,6 +33,7 @@ char *msync_import_tachibk_base64(const char *tachibk_base64, const char *device
 char *msync_export_tachibk_base64(const char *works_json, int64_t now_ms);
 char *msync_inspect_cbz_base64(const char *cbz_base64);
 char *msync_read_cbz_entry_base64(const char *cbz_base64, const char *entry_name);
+char *msync_pair_downloads(const char *request_json);
 
 /* Multi-profile vault & E2E sync encryption (MSE2 AES-256-GCM + MSE1 XChaCha20-Poly1305) */
 char *msync_add_profile(const char *request_json);

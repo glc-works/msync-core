@@ -36,6 +36,25 @@ pub struct HistoryState {
     pub updated_ts: i64,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkMergeState {
+    pub primary_work_id: String,
+    pub absorbed_work_id: String,
+    pub updated_ts: i64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WorkSplitState {
+    pub original_work_id: String,
+    pub new_work_id: String,
+    pub moved_binding: SyncMangaRef,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_title: Option<String>,
+    pub updated_ts: i64,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct MergeReport {
     pub applied: usize,
@@ -53,6 +72,10 @@ pub struct SyncSnapshotState {
     pub history: BTreeMap<String, HistoryState>,
     pub categories: BTreeMap<String, (i64, i64, i64)>, // name -> (order, flags, ts)
     pub tombstones: BTreeMap<String, i64>,             // "kind|key" -> ts
+    #[serde(default)]
+    pub work_merges: BTreeMap<String, WorkMergeState>, // absorbed_work_id -> merge state
+    #[serde(default)]
+    pub work_splits: BTreeMap<String, WorkSplitState>, // moved_binding.key() -> split state
 }
 
 impl SyncSnapshotState {
@@ -269,6 +292,100 @@ impl SyncSnapshotState {
                     report.applied += 1;
                 }
             }
+            SyncOpType::WorkMerge => {
+                let (Some(ref primary_id), Some(ref absorbed_id)) =
+                    (&op.primary_work_id, &op.absorbed_work_id)
+                else {
+                    return;
+                };
+                if primary_id == absorbed_id {
+                    return;
+                }
+                if let Some(existing) = self.work_merges.get(absorbed_id) {
+                    if op.timestamp < existing.updated_ts {
+                        report.skipped_stale += 1;
+                        return;
+                    }
+                }
+                // Ignore a merge that is older than a later split restoring the same workId
+                if self
+                    .work_splits
+                    .values()
+                    .any(|s| s.new_work_id == *absorbed_id && op.timestamp < s.updated_ts)
+                {
+                    report.skipped_stale += 1;
+                    return;
+                }
+                self.work_merges.insert(
+                    absorbed_id.clone(),
+                    WorkMergeState {
+                        primary_work_id: primary_id.clone(),
+                        absorbed_work_id: absorbed_id.clone(),
+                        updated_ts: op.timestamp,
+                    },
+                );
+                // Re-point any MangaState referencing absorbed_work_id to primary_work_id without touching chapters/history
+                for manga_state in self.manga.values_mut() {
+                    if let Some(ref mut meta) = manga_state.meta {
+                        if meta.work_id.as_deref() == Some(absorbed_id.as_str()) {
+                            meta.work_id = Some(primary_id.clone());
+                        }
+                    }
+                }
+                report.applied += 1;
+            }
+            SyncOpType::WorkSplit => {
+                let (Some(ref orig_id), Some(ref new_id), Some(ref binding)) =
+                    (&op.primary_work_id, &op.split_work_id, &op.manga)
+                else {
+                    return;
+                };
+                let b_key = binding.key();
+                if let Some(existing) = self.work_splits.get(&b_key) {
+                    if op.timestamp < existing.updated_ts {
+                        report.skipped_stale += 1;
+                        return;
+                    }
+                }
+                // Cancel any older active merge for the split/absorbed work
+                if let Some(ref absorbed) = op.absorbed_work_id {
+                    if self
+                        .work_merges
+                        .get(absorbed)
+                        .is_some_and(|m| m.updated_ts <= op.timestamp)
+                    {
+                        self.work_merges.remove(absorbed);
+                    }
+                }
+                if self
+                    .work_merges
+                    .get(new_id)
+                    .is_some_and(|m| m.updated_ts <= op.timestamp)
+                {
+                    self.work_merges.remove(new_id);
+                }
+                self.work_splits.insert(
+                    b_key.clone(),
+                    WorkSplitState {
+                        original_work_id: orig_id.clone(),
+                        new_work_id: new_id.clone(),
+                        moved_binding: binding.clone(),
+                        split_title: op.split_title.clone(),
+                        updated_ts: op.timestamp,
+                    },
+                );
+                if let Some(manga_state) = self.manga.get_mut(&b_key) {
+                    if let Some(ref mut meta) = manga_state.meta {
+                        meta.work_id = Some(new_id.clone());
+                        if let Some(ref title) = op.split_title {
+                            if !title.trim().is_empty() {
+                                meta.title = title.clone();
+                            }
+                        }
+                    }
+                }
+                report.applied += 1;
+            }
             SyncOpType::ExtensionStoreUpsert
             | SyncOpType::ExtensionStoreDelete
             | SyncOpType::MangaMigrated => {
@@ -302,6 +419,11 @@ pub fn compact_operations(ops: &[SyncOperation]) -> Vec<SyncOperation> {
             SyncOpType::CategoryUpsert | SyncOpType::CategoryDelete => {
                 op.category_name.as_ref().map(|n| format!("cat|{n}"))
             }
+            SyncOpType::WorkMerge => op
+                .absorbed_work_id
+                .as_ref()
+                .map(|id| format!("wmerge|{id}")),
+            SyncOpType::WorkSplit => op.manga.as_ref().map(|m| format!("wsplit|{}", m.key())),
             _ => None,
         };
 
@@ -377,6 +499,10 @@ mod tests {
             target_manga_meta: None,
             replace_old: None,
             migrated_chapters: None,
+            primary_work_id: None,
+            absorbed_work_id: None,
+            split_work_id: None,
+            split_title: None,
         }
     }
 
@@ -411,5 +537,65 @@ mod tests {
         let compacted = compact_operations(&ops);
         assert_eq!(compacted.len(), 1);
         assert_eq!(compacted[0].last_page_read, Some(100));
+    }
+
+    #[test]
+    fn work_merge_and_split_replay_is_reversible_and_preserves_chapter_progress() {
+        let mut state = SyncSnapshotState::default();
+
+        let mut fav_a = mk_op("fav-a", 10, SyncOpType::MangaFavorite);
+        fav_a.manga = Some(SyncMangaRef::new(1, "/m/a"));
+        fav_a.manga_meta.as_mut().unwrap().work_id = Some("msw_a".into());
+
+        let mut fav_b = mk_op("fav-b", 11, SyncOpType::MangaFavorite);
+        fav_b.manga = Some(SyncMangaRef::new(2, "/m/b"));
+        fav_b.manga_meta.as_mut().unwrap().work_id = Some("msw_b".into());
+
+        let mut prog_b = mk_op("ch-b", 12, SyncOpType::ChapterProgress);
+        prog_b.manga = Some(SyncMangaRef::new(2, "/m/b"));
+        prog_b.last_page_read = Some(19);
+
+        let mut merge = mk_op("wm-1", 20, SyncOpType::WorkMerge);
+        merge.primary_work_id = Some("msw_a".into());
+        merge.absorbed_work_id = Some("msw_b".into());
+
+        state.apply_operations(&[fav_a, fav_b, prog_b, merge]);
+        assert_eq!(
+            state.manga["2|/m/b"]
+                .meta
+                .as_ref()
+                .and_then(|m| m.work_id.as_deref()),
+            Some("msw_a")
+        );
+        assert_eq!(state.work_merges["msw_b"].primary_work_id, "msw_a");
+        // Chapter progress on binding 2|/m/b must remain completely intact
+        assert_eq!(state.chapters["2|/m/b|/c/1"].last_page_read, 19);
+
+        // Now split binding 2|/m/b back into msw_b at ts=30
+        let mut split = mk_op("ws-1", 30, SyncOpType::WorkSplit);
+        split.primary_work_id = Some("msw_a".into());
+        split.absorbed_work_id = Some("msw_b".into());
+        split.split_work_id = Some("msw_b".into());
+        split.split_title = Some("Restored B".into());
+        split.manga = Some(SyncMangaRef::new(2, "/m/b"));
+
+        state.apply_operations(&[split]);
+        assert!(!state.work_merges.contains_key("msw_b"));
+        assert_eq!(
+            state.manga["2|/m/b"]
+                .meta
+                .as_ref()
+                .and_then(|m| m.work_id.as_deref()),
+            Some("msw_b")
+        );
+        assert_eq!(state.chapters["2|/m/b|/c/1"].last_page_read, 19);
+
+        // Stale merge replay (ts=25 < split ts=30) must be rejected
+        let mut stale_merge = mk_op("wm-stale", 25, SyncOpType::WorkMerge);
+        stale_merge.primary_work_id = Some("msw_a".into());
+        stale_merge.absorbed_work_id = Some("msw_b".into());
+        let rep = state.apply_operations(&[stale_merge]);
+        assert_eq!(rep.skipped_stale, 1);
+        assert!(!state.work_merges.contains_key("msw_b"));
     }
 }
