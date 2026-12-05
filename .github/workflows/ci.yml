@@ -23,3 +23,10 @@ jobs:
         run: cargo test --workspace
       - name: Check WASM target (Browser)
         run: cargo check --target wasm32-unknown-unknown -p msync-wasm
+      - name: Verify UniFFI Kotlin & Swift binding generation
+        run: |
+          cargo build -p msync-uniffi
+          cargo run -p msync-uniffi --bin uniffi-bindgen -- generate --library target/debug/libmsync_uniffi.so --language kotlin --out-dir target/uniffi-out/kotlin
+          cargo run -p msync-uniffi --bin uniffi-bindgen -- generate --library target/debug/libmsync_uniffi.so --language swift --out-dir target/uniffi-out/swift
+          test -f target/uniffi-out/kotlin/uniffi/msync_uniffi/msync_uniffi.kt
+          test -f target/uniffi-out/swift/msync_uniffi.swift

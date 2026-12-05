@@ -5,7 +5,9 @@ members = [
     "crates/msync-engine",
     "crates/msync-migrate",
     "crates/msync-profile",
+    "crates/msync-sources",
     "crates/msync-ffi",
+    "crates/msync-uniffi",
     "crates/msync-wasm",
     "crates/msync-cli",
 ]

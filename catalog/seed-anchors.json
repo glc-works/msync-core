@@ -1,0 +1,297 @@
+{
+  "schemaVersion": 1,
+  "generatedAtMs": 1733328000000,
+  "entries": [
+    {
+      "workId": "msw_anchor_solo_leveling",
+      "titles": {
+        "canonical": "Solo Leveling",
+        "localized": { "en": "Solo Leveling", "id": "Solo Leveling" },
+        "alt": ["Na Honjaman Level Up", "Aku Naik Level Sendirian", "俺だけレベルアップな件"]
+      },
+      "properties": {
+        "originFormat": "MANHWA",
+        "originalLanguage": "ko",
+        "publicationStatus": "COMPLETED",
+        "demographic": "SHOUNEN",
+        "contentRating": "SAFE",
+        "releaseYear": 2018,
+        "authors": ["Chugong"],
+        "artists": ["DUBU (REDICE STUDIO)"]
+      },
+      "canonicalTags": ["action", "adventure", "fantasy", "monsters"],
+      "externalIds": {
+        "anilist": 105398,
+        "mal": 121496,
+        "mangaupdates": "151349",
+        "mangadex": "32d76d19-8a05-4db0-9fc2-e0b0648fe9d0"
+      }
+    },
+    {
+      "workId": "msw_anchor_frieren",
+      "titles": {
+        "canonical": "Frieren: Beyond Journey's End",
+        "localized": { "en": "Frieren: Beyond Journey's End", "id": "Frieren: After The End" },
+        "alt": ["Sousou no Frieren", "葬送のフリーレン"]
+      },
+      "properties": {
+        "originFormat": "MANGA",
+        "originalLanguage": "ja",
+        "publicationStatus": "ONGOING",
+        "demographic": "SHOUNEN",
+        "contentRating": "SAFE",
+        "releaseYear": 2020,
+        "authors": ["Kanehito Yamada"],
+        "artists": ["Tsukasa Abe"]
+      },
+      "canonicalTags": ["adventure", "drama", "fantasy", "slice-of-life"],
+      "externalIds": {
+        "anilist": 118586,
+        "mal": 126287,
+        "mangaupdates": "165944",
+        "mangadex": "b0b721ff-c388-4486-aa0f-c2b0bb321512"
+      }
+    },
+    {
+      "workId": "msw_anchor_orv",
+      "titles": {
+        "canonical": "Omniscient Reader's Viewpoint",
+        "localized": { "en": "Omniscient Reader", "id": "Sudut Pandang Pembaca Mahatahu" },
+        "alt": ["Omniscient Reader", "Jeonjijeok Dokja Sijeom", "전지적 독자 시점"]
+      },
+      "properties": {
+        "originFormat": "MANHWA",
+        "originalLanguage": "ko",
+        "publicationStatus": "ONGOING",
+        "demographic": "SHOUNEN",
+        "contentRating": "SAFE",
+        "releaseYear": 2020,
+        "authors": ["singNsong"],
+        "artists": ["Sleepy-C"]
+      },
+      "canonicalTags": ["action", "adventure", "fantasy", "apocalyptic"],
+      "externalIds": {
+        "anilist": 119257,
+        "mal": 132214,
+        "mangaupdates": "167681",
+        "mangadex": "32d76d19-8a05-4db0-9fc2-orv"
+      }
+    },
+    {
+      "workId": "msw_anchor_one_piece",
+      "titles": {
+        "canonical": "One Piece",
+        "localized": { "en": "One Piece", "id": "One Piece" },
+        "alt": ["ワンピース"]
+      },
+      "properties": {
+        "originFormat": "MANGA",
+        "originalLanguage": "ja",
+        "publicationStatus": "ONGOING",
+        "demographic": "SHOUNEN",
+        "contentRating": "SAFE",
+        "releaseYear": 1997,
+        "authors": ["Eiichiro Oda"],
+        "artists": ["Eiichiro Oda"]
+      },
+      "canonicalTags": ["action", "adventure", "comedy", "fantasy"],
+      "externalIds": {
+        "anilist": 30013,
+        "mal": 13,
+        "mangaupdates": "33"
+      }
+    },
+    {
+      "workId": "msw_anchor_berserk",
+      "titles": {
+        "canonical": "Berserk",
+        "localized": { "en": "Berserk", "id": "Berserk" },
+        "alt": ["ベルセルク"]
+      },
+      "properties": {
+        "originFormat": "MANGA",
+        "originalLanguage": "ja",
+        "publicationStatus": "ONGOING",
+        "demographic": "SEINEN",
+        "contentRating": "SUGGESTIVE",
+        "releaseYear": 1989,
+        "authors": ["Kentaro Miura"],
+        "artists": ["Kentaro Miura"]
+      },
+      "canonicalTags": ["action", "dark-fantasy", "drama", "horror"],
+      "externalIds": {
+        "anilist": 30002,
+        "mal": 2,
+        "mangaupdates": "88"
+      }
+    },
+    {
+      "workId": "msw_anchor_tower_of_god",
+      "titles": {
+        "canonical": "Tower of God",
+        "localized": { "en": "Tower of God", "id": "Tower of God" },
+        "alt": ["Sinui Tap", "신의 탑"]
+      },
+      "properties": {
+        "originFormat": "MANHWA",
+        "originalLanguage": "ko",
+        "publicationStatus": "ONGOING",
+        "demographic": "SHOUNEN",
+        "contentRating": "SAFE",
+        "releaseYear": 2010,
+        "authors": ["SIU"],
+        "artists": ["SIU"]
+      },
+      "canonicalTags": ["action", "adventure", "fantasy", "mystery"],
+      "externalIds": {
+        "anilist": 85143,
+        "mal": 122663,
+        "mangaupdates": "55901"
+      }
+    },
+    {
+      "workId": "msw_anchor_vagabond",
+      "titles": {
+        "canonical": "Vagabond",
+        "localized": { "en": "Vagabond", "id": "Vagabond" },
+        "alt": ["バガボンド"]
+      },
+      "properties": {
+        "originFormat": "MANGA",
+        "originalLanguage": "ja",
+        "publicationStatus": "HIATUS",
+        "demographic": "SEINEN",
+        "contentRating": "SAFE",
+        "releaseYear": 1998,
+        "authors": ["Takehiko Inoue"],
+        "artists": ["Takehiko Inoue"]
+      },
+      "canonicalTags": ["action", "drama", "historical", "martial-arts"],
+      "externalIds": {
+        "anilist": 30656,
+        "mal": 656,
+        "mangaupdates": "387"
+      }
+    },
+    {
+      "workId": "msw_anchor_vinland_saga",
+      "titles": {
+        "canonical": "Vinland Saga",
+        "localized": { "en": "Vinland Saga", "id": "Vinland Saga" },
+        "alt": ["ヴィンランド・サガ"]
+      },
+      "properties": {
+        "originFormat": "MANGA",
+        "originalLanguage": "ja",
+        "publicationStatus": "ONGOING",
+        "demographic": "SEINEN",
+        "contentRating": "SAFE",
+        "releaseYear": 2005,
+        "authors": ["Makoto Yukimura"],
+        "artists": ["Makoto Yukimura"]
+      },
+      "canonicalTags": ["action", "adventure", "drama", "historical"],
+      "externalIds": {
+        "anilist": 30642,
+        "mal": 642,
+        "mangaupdates": "1568"
+      }
+    },
+    {
+      "workId": "msw_anchor_kingdom",
+      "titles": {
+        "canonical": "Kingdom",
+        "localized": { "en": "Kingdom", "id": "Kingdom" },
+        "alt": ["キングダム"]
+      },
+      "properties": {
+        "originFormat": "MANGA",
+        "originalLanguage": "ja",
+        "publicationStatus": "ONGOING",
+        "demographic": "SEINEN",
+        "contentRating": "SAFE",
+        "releaseYear": 2006,
+        "authors": ["Yasuhisa Hara"],
+        "artists": ["Yasuhisa Hara"]
+      },
+      "canonicalTags": ["action", "drama", "historical", "military"],
+      "externalIds": {
+        "anilist": 46765,
+        "mal": 16765,
+        "mangaupdates": "14444"
+      }
+    },
+    {
+      "workId": "msw_anchor_dungeon_meshi",
+      "titles": {
+        "canonical": "Delicious in Dungeon",
+        "localized": { "en": "Delicious in Dungeon", "id": "Dungeon Meshi" },
+        "alt": ["Dungeon Meshi", "ダンジョン飯"]
+      },
+      "properties": {
+        "originFormat": "MANGA",
+        "originalLanguage": "ja",
+        "publicationStatus": "COMPLETED",
+        "demographic": "SEINEN",
+        "contentRating": "SAFE",
+        "releaseYear": 2014,
+        "authors": ["Ryoko Kui"],
+        "artists": ["Ryoko Kui"]
+      },
+      "canonicalTags": ["adventure", "comedy", "cooking", "fantasy"],
+      "externalIds": {
+        "anilist": 86082,
+        "mal": 85781,
+        "mangaupdates": "106656"
+      }
+    },
+    {
+      "workId": "msw_anchor_chainsaw_man",
+      "titles": {
+        "canonical": "Chainsaw Man",
+        "localized": { "en": "Chainsaw Man", "id": "Chainsaw Man" },
+        "alt": ["チェンソーマン"]
+      },
+      "properties": {
+        "originFormat": "MANGA",
+        "originalLanguage": "ja",
+        "publicationStatus": "ONGOING",
+        "demographic": "SHOUNEN",
+        "contentRating": "SUGGESTIVE",
+        "releaseYear": 2018,
+        "authors": ["Tatsuki Fujimoto"],
+        "artists": ["Tatsuki Fujimoto"]
+      },
+      "canonicalTags": ["action", "comedy", "horror", "supernatural"],
+      "externalIds": {
+        "anilist": 105778,
+        "mal": 116778,
+        "mangaupdates": "151847"
+      }
+    },
+    {
+      "workId": "msw_anchor_nano_machine",
+      "titles": {
+        "canonical": "Nano Machine",
+        "localized": { "en": "Nano Machine", "id": "Nano Machine" },
+        "alt": ["Nano Masin", "나노 마신"]
+      },
+      "properties": {
+        "originFormat": "MANHWA",
+        "originalLanguage": "ko",
+        "publicationStatus": "ONGOING",
+        "demographic": "SHOUNEN",
+        "contentRating": "SAFE",
+        "releaseYear": 2020,
+        "authors": ["Han-Joong-Wueol-Ya"],
+        "artists": ["Geum-Gang-Bul-Goe"]
+      },
+      "canonicalTags": ["action", "martial-arts", "murim", "sci-fi"],
+      "externalIds": {
+        "anilist": 120980,
+        "mal": 147120,
+        "mangaupdates": "167977"
+      }
+    }
+  ]
+}

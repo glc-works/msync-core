@@ -10,6 +10,7 @@ name = "msync"
 path = "src/main.rs"
 
 [dependencies]
+flate2.workspace = true
 msync-canon = { path = "../msync-canon" }
 msync-migrate = { path = "../msync-migrate" }
 msync-profile = { path = "../msync-profile" }

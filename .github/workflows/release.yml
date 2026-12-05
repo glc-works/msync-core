@@ -7,7 +7,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Release tag to publish (e.g. v0.1.0)"
+        description: "Release tag to publish (e.g. v0.2.0)"
         required: true
 
 permissions:
@@ -69,6 +69,59 @@ jobs:
             dist/msync-ffi-*.tar.gz
             dist/msync-ffi-*.zip
 
+  build-uniffi-and-android:
+    name: Build UniFFI Bindings & Android Native Libs
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-linux-android,armv7-linux-androideabi
+      - uses: Swatinem/rust-cache@v2
+      - name: Install cargo-ndk
+        run: cargo install cargo-ndk --locked
+      - name: Generate Kotlin & Swift UniFFI bindings
+        run: |
+          cargo build --release -p msync-uniffi
+          mkdir -p dist/uniffi/kotlin dist/uniffi/swift
+          cargo run --release -p msync-uniffi --bin uniffi-bindgen -- generate --library target/release/libmsync_uniffi.so --language kotlin --out-dir dist/uniffi/kotlin
+          cargo run --release -p msync-uniffi --bin uniffi-bindgen -- generate --library target/release/libmsync_uniffi.so --language swift --out-dir dist/uniffi/swift
+          tar -C dist/uniffi -czf dist/msync-uniffi-bindings.tar.gz kotlin swift
+      - name: Cross-compile Android arm64-v8a & armeabi-v7a shared libraries
+        run: |
+          mkdir -p dist/android-jniLibs
+          cargo ndk -t arm64-v8a -t armeabi-v7a -o dist/android-jniLibs build --release -p msync-uniffi -p msync-ffi
+          tar -C dist/android-jniLibs -czf dist/msync-android-jniLibs.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-android-uniffi
+          path: |
+            dist/msync-uniffi-bindings.tar.gz
+            dist/msync-android-jniLibs.tar.gz
+
+  build-ios:
+    name: Build iOS Static Libraries
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim
+      - uses: Swatinem/rust-cache@v2
+      - name: Build iOS device & simulator static libs
+        run: |
+          cargo build --release --target aarch64-apple-ios -p msync-uniffi -p msync-ffi
+          cargo build --release --target aarch64-apple-ios-sim -p msync-uniffi -p msync-ffi
+          mkdir -p dist/ios/device dist/ios/simulator dist/ios/include
+          cp target/aarch64-apple-ios/release/libmsync_uniffi.a target/aarch64-apple-ios/release/libmsync_ffi.a dist/ios/device/
+          cp target/aarch64-apple-ios-sim/release/libmsync_uniffi.a target/aarch64-apple-ios-sim/release/libmsync_ffi.a dist/ios/simulator/
+          cp crates/msync-ffi/include/msync_ffi.h dist/ios/include/
+          tar -C dist/ios -czf dist/msync-ios-staticlibs.tar.gz .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-ios
+          path: dist/msync-ios-staticlibs.tar.gz
+
   build-wasm:
     name: Build WebAssembly bundle
     runs-on: ubuntu-latest
@@ -93,7 +146,7 @@ jobs:
   publish:
     name: Publish GitHub Release
     runs-on: ubuntu-latest
-    needs: [build-native, build-wasm]
+    needs: [build-native, build-uniffi-and-android, build-ios, build-wasm]
     steps:
       - uses: actions/download-artifact@v4
         with:

@@ -146,6 +146,116 @@ impl AnchorCatalogSnapshot {
     }
 }
 
+/// Deterministic Layer-2 catalog snapshot builder that ingests raw anchor records
+/// (from AniList, MangaUpdates, MangaDex, and community Indonesian/manhwa/manhua curation),
+/// normalizes all tags via `TagNormalizer`, deduplicates conservatively by external anchors
+/// or exact normalized canonical title + author, and outputs a deterministically sorted snapshot.
+pub struct AnchorCatalogBuilder;
+
+impl AnchorCatalogBuilder {
+    pub fn build_snapshot(
+        raw_entries: Vec<AnchorCatalogEntry>,
+        generated_at_ms: i64,
+    ) -> AnchorCatalogSnapshot {
+        let mut merged: Vec<AnchorCatalogEntry> = Vec::new();
+
+        for mut incoming in raw_entries {
+            incoming.titles.canonical = incoming.titles.canonical.trim().to_string();
+            if incoming.titles.canonical.is_empty() {
+                continue;
+            }
+            incoming.canonical_tags =
+                crate::tags::TagNormalizer::canonicalize_list(&incoming.canonical_tags);
+
+            let incoming_norm_title = WorkMatcher::normalize_title(&incoming.titles.canonical);
+            let incoming_authors: Vec<String> = incoming
+                .properties
+                .authors
+                .iter()
+                .map(|a| WorkMatcher::normalize_title(a))
+                .filter(|a| !a.is_empty())
+                .collect();
+
+            let match_idx = merged.iter().position(|existing| {
+                if existing
+                    .external_ids
+                    .shares_any_anchor(&incoming.external_ids)
+                {
+                    return true;
+                }
+                let same_title = !incoming_norm_title.is_empty()
+                    && WorkMatcher::normalize_title(&existing.titles.canonical)
+                        == incoming_norm_title;
+                if !same_title {
+                    return false;
+                }
+                if existing.properties.authors.is_empty() || incoming_authors.is_empty() {
+                    return true;
+                }
+                existing
+                    .properties
+                    .authors
+                    .iter()
+                    .map(|a| WorkMatcher::normalize_title(a))
+                    .any(|a| !a.is_empty() && incoming_authors.contains(&a))
+            });
+
+            if let Some(idx) = match_idx {
+                let target = &mut merged[idx];
+                target.external_ids.merge_from(&incoming.external_ids);
+                for (lang, title) in incoming.titles.localized {
+                    target.titles.localized.entry(lang).or_insert(title);
+                }
+                if incoming.titles.canonical != target.titles.canonical {
+                    target.titles.alt.insert(incoming.titles.canonical);
+                }
+                target.titles.alt.extend(incoming.titles.alt);
+
+                let mut tags: std::collections::BTreeSet<String> =
+                    target.canonical_tags.iter().cloned().collect();
+                tags.extend(incoming.canonical_tags);
+                target.canonical_tags = tags.into_iter().collect();
+
+                if target.properties.origin_format == crate::work::OriginFormat::Unknown {
+                    target.properties.origin_format = incoming.properties.origin_format;
+                }
+                if target.properties.original_language.is_none() {
+                    target.properties.original_language = incoming.properties.original_language;
+                }
+                if target.properties.publication_status == crate::work::PublicationStatus::Unknown {
+                    target.properties.publication_status = incoming.properties.publication_status;
+                }
+                if target.properties.demographic == crate::work::Demographic::Unknown {
+                    target.properties.demographic = incoming.properties.demographic;
+                }
+                if target.properties.release_year.is_none() {
+                    target.properties.release_year = incoming.properties.release_year;
+                }
+                if target.properties.authors.is_empty() {
+                    target.properties.authors = incoming.properties.authors;
+                }
+                if target.properties.artists.is_empty() {
+                    target.properties.artists = incoming.properties.artists;
+                }
+            } else {
+                merged.push(incoming);
+            }
+        }
+
+        merged.sort_by(|a, b| {
+            WorkMatcher::normalize_title(&a.titles.canonical)
+                .cmp(&WorkMatcher::normalize_title(&b.titles.canonical))
+                .then_with(|| a.titles.canonical.cmp(&b.titles.canonical))
+        });
+
+        AnchorCatalogSnapshot {
+            schema_version: 1,
+            generated_at_ms,
+            entries: merged,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -237,5 +347,61 @@ mod tests {
 
         assert!(!catalog.enrich_work(&mut work));
         assert_eq!(work.external_ids.anilist, None);
+    }
+
+    #[test]
+    fn builder_deduplicates_by_external_id_and_normalizes_tags() {
+        let e1 = AnchorCatalogEntry {
+            work_id: Some("msw_a".into()),
+            titles: CanonicalTitles {
+                canonical: "Frieren: Beyond Journey's End".into(),
+                localized: BTreeMap::from([("en".into(), "Frieren".into())]),
+                alt: BTreeSet::new(),
+            },
+            properties: CanonicalProperties {
+                origin_format: OriginFormat::Manga,
+                release_year: Some(2020),
+                authors: vec!["Kanehito Yamada".into()],
+                ..CanonicalProperties::default()
+            },
+            canonical_tags: vec!["Fantasi".into(), "Petualangan".into()],
+            external_ids: ExternalIds {
+                anilist: Some(118586),
+                ..ExternalIds::default()
+            },
+        };
+        let e2 = AnchorCatalogEntry {
+            work_id: None,
+            titles: CanonicalTitles {
+                canonical: "Sousou no Frieren".into(),
+                localized: BTreeMap::from([("id".into(), "Frieren: After The End".into())]),
+                alt: BTreeSet::from(["葬送のフリーレン".into()]),
+            },
+            properties: CanonicalProperties {
+                original_language: Some("ja".into()),
+                ..CanonicalProperties::default()
+            },
+            canonical_tags: vec!["Drama".into(), "Slice of Life".into()],
+            external_ids: ExternalIds {
+                anilist: Some(118586),
+                mal: Some(126287),
+                ..ExternalIds::default()
+            },
+        };
+
+        let snap = AnchorCatalogBuilder::build_snapshot(vec![e1, e2], 1733350000000);
+        assert_eq!(snap.schema_version, 1);
+        assert_eq!(snap.entries.len(), 1);
+        let merged = &snap.entries[0];
+        assert_eq!(merged.external_ids.anilist, Some(118586));
+        assert_eq!(merged.external_ids.mal, Some(126287));
+        assert!(merged.titles.alt.contains("Sousou no Frieren"));
+        assert_eq!(
+            merged.titles.localized.get("id").map(String::as_str),
+            Some("Frieren: After The End")
+        );
+        assert!(merged.canonical_tags.contains(&"fantasy".to_string()));
+        assert!(merged.canonical_tags.contains(&"adventure".to_string()));
+        assert!(merged.canonical_tags.contains(&"slice-of-life".to_string()));
     }
 }

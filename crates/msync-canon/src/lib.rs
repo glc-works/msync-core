@@ -6,7 +6,7 @@ pub mod chapter;
 pub mod tags;
 pub mod work;
 
-pub use catalog::{AnchorCatalogEntry, AnchorCatalogSnapshot};
+pub use catalog::{AnchorCatalogBuilder, AnchorCatalogEntry, AnchorCatalogSnapshot};
 pub use chapter::{ChapterNumberNormalizer, NormalizedChapterNumber};
 pub use tags::{CanonicalTag, CanonicalTagRef, TagNormalizer};
 pub use work::{

@@ -7,7 +7,12 @@
 //! - `msync e2e decrypt <in.mse2> --passphrase <secret> --out <out>` — decrypt MSE2 file.
 //! - `msync tag <raw-tag>` / `msync chapter <name>` — normalize EN/ID/romaji tags & chapter numbers.
 
-use msync_canon::{AnchorCatalogSnapshot, CanonicalWork, ChapterNumberNormalizer, TagNormalizer};
+use flate2::write::GzEncoder;
+use flate2::Compression;
+use msync_canon::{
+    AnchorCatalogBuilder, AnchorCatalogEntry, AnchorCatalogSnapshot, CanonicalWork,
+    ChapterNumberNormalizer, TagNormalizer,
+};
 use msync_migrate::{
     compact_loose_folder_to_cbz, decode_tachibk, export_works_to_tachibk, import_tachibk,
     scan_and_pair_downloads_dir, ChapterArchiveMeta, ExportWorkInput,
@@ -15,6 +20,7 @@ use msync_migrate::{
 use msync_profile::{decrypt_sync_payload_mse2, encrypt_sync_payload_mse2};
 use std::env;
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -278,46 +284,107 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         "catalog" => {
             let sub = args.get(1).map(String::as_str).unwrap_or("");
-            if sub != "enrich" {
-                return Err("Unknown catalog subcommand (expected 'enrich')".into());
-            }
-            let works_path = args.get(2).ok_or_else(|| {
-                "Usage: msync catalog enrich <works.json> --catalog <snapshot.json> [--out <out.json>]"
-                    .to_string()
-            })?;
-            let catalog_path = flag_value(args, "--catalog")
-                .ok_or_else(|| "Missing --catalog <snapshot.json>".to_string())?;
-            let works_raw = fs::read_to_string(works_path)
-                .map_err(|e| format!("Failed reading {works_path}: {e}"))?;
-            let catalog_raw = fs::read_to_string(&catalog_path)
-                .map_err(|e| format!("Failed reading {catalog_path}: {e}"))?;
+            match sub {
+                "build" => {
+                    let out_path = flag_value(args, "--out").ok_or_else(|| {
+                        "Usage: msync catalog build <input1.json> [input2.json ...] --out <snapshot.json[.gz]>"
+                            .to_string()
+                    })?;
+                    let mut input_paths = Vec::new();
+                    let mut i = 2;
+                    while i < args.len() {
+                        if args[i] == "--out" {
+                            i += 2;
+                            continue;
+                        }
+                        input_paths.push(args[i].clone());
+                        i += 1;
+                    }
+                    if input_paths.is_empty() {
+                        return Err("Provide at least one input JSON file for catalog build".into());
+                    }
+                    let mut raw_entries: Vec<AnchorCatalogEntry> = Vec::new();
+                    for path in &input_paths {
+                        let text = fs::read_to_string(path)
+                            .map_err(|e| format!("Failed reading {path}: {e}"))?;
+                        let val: serde_json::Value = serde_json::from_str(&text)
+                            .map_err(|e| format!("Invalid JSON in {path}: {e}"))?;
+                        let entries: Vec<AnchorCatalogEntry> = if let Some(arr) = val.get("entries")
+                        {
+                            serde_json::from_value(arr.clone())
+                                .map_err(|e| format!("Invalid entries in {path}: {e}"))?
+                        } else {
+                            serde_json::from_value(val)
+                                .map_err(|e| format!("Invalid anchor array in {path}: {e}"))?
+                        };
+                        raw_entries.extend(entries);
+                    }
+                    let snap = AnchorCatalogBuilder::build_snapshot(raw_entries, now_ms());
+                    let json_bytes = serde_json::to_vec_pretty(&snap).map_err(|e| e.to_string())?;
+                    if out_path.ends_with(".gz") {
+                        let mut enc = GzEncoder::new(Vec::new(), Compression::best());
+                        enc.write_all(&json_bytes).map_err(|e| e.to_string())?;
+                        let gz = enc.finish().map_err(|e| e.to_string())?;
+                        fs::write(&out_path, &gz)
+                            .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+                        println!(
+                            "Built gzipped catalog snapshot ({} entries, {} bytes) -> {out_path}",
+                            snap.entries.len(),
+                            gz.len()
+                        );
+                    } else {
+                        fs::write(&out_path, &json_bytes)
+                            .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+                        println!(
+                            "Built catalog snapshot ({} entries, {} bytes) -> {out_path}",
+                            snap.entries.len(),
+                            json_bytes.len()
+                        );
+                    }
+                    Ok(())
+                }
+                "enrich" => {
+                    let works_path = args.get(2).ok_or_else(|| {
+                        "Usage: msync catalog enrich <works.json> --catalog <snapshot.json> [--out <out.json>]"
+                            .to_string()
+                    })?;
+                    let catalog_path = flag_value(args, "--catalog")
+                        .ok_or_else(|| "Missing --catalog <snapshot.json>".to_string())?;
+                    let works_raw = fs::read_to_string(works_path)
+                        .map_err(|e| format!("Failed reading {works_path}: {e}"))?;
+                    let catalog_raw = fs::read_to_string(&catalog_path)
+                        .map_err(|e| format!("Failed reading {catalog_path}: {e}"))?;
 
-            // Accepts either a bare CanonicalWork[] array or the `{ "works": [...] }` output of `msync migrate import`.
-            let parsed_works: serde_json::Value =
-                serde_json::from_str(&works_raw).map_err(|e| format!("Invalid works JSON: {e}"))?;
-            let mut works: Vec<CanonicalWork> = if let Some(arr) = parsed_works.get("works") {
-                serde_json::from_value(arr.clone())
-                    .map_err(|e| format!("Invalid works field: {e}"))?
-            } else {
-                serde_json::from_value(parsed_works)
-                    .map_err(|e| format!("Invalid works array: {e}"))?
-            };
-            let catalog: AnchorCatalogSnapshot = serde_json::from_str(&catalog_raw)
-                .map_err(|e| format!("Invalid catalog snapshot JSON: {e}"))?;
-            let enriched_count = catalog.enrich_works(&mut works);
-            let out_json = serde_json::to_string_pretty(&serde_json::json!({
-                "enrichedCount": enriched_count,
-                "works": works,
-            }))
-            .map_err(|e| e.to_string())?;
-            if let Some(out_path) = flag_value(args, "--out") {
-                fs::write(&out_path, &out_json)
-                    .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
-                println!("Enriched {enriched_count} work(s) -> {out_path}");
-            } else {
-                println!("{out_json}");
+                    // Accepts either a bare CanonicalWork[] array or the `{ "works": [...] }` output of `msync migrate import`.
+                    let parsed_works: serde_json::Value = serde_json::from_str(&works_raw)
+                        .map_err(|e| format!("Invalid works JSON: {e}"))?;
+                    let mut works: Vec<CanonicalWork> = if let Some(arr) = parsed_works.get("works")
+                    {
+                        serde_json::from_value(arr.clone())
+                            .map_err(|e| format!("Invalid works field: {e}"))?
+                    } else {
+                        serde_json::from_value(parsed_works)
+                            .map_err(|e| format!("Invalid works array: {e}"))?
+                    };
+                    let catalog: AnchorCatalogSnapshot = serde_json::from_str(&catalog_raw)
+                        .map_err(|e| format!("Invalid catalog snapshot JSON: {e}"))?;
+                    let enriched_count = catalog.enrich_works(&mut works);
+                    let out_json = serde_json::to_string_pretty(&serde_json::json!({
+                        "enrichedCount": enriched_count,
+                        "works": works,
+                    }))
+                    .map_err(|e| e.to_string())?;
+                    if let Some(out_path) = flag_value(args, "--out") {
+                        fs::write(&out_path, &out_json)
+                            .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+                        println!("Enriched {enriched_count} work(s) -> {out_path}");
+                    } else {
+                        println!("{out_json}");
+                    }
+                    Ok(())
+                }
+                _ => Err("Unknown catalog subcommand (expected 'build' or 'enrich')".into()),
             }
-            Ok(())
         }
         "chapter" => {
             let raw = args

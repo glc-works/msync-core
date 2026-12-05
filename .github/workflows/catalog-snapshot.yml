@@ -1,0 +1,25 @@
+name: Build Layer-2 Anchor Catalog Snapshot
+
+on:
+  schedule:
+    - cron: "0 3 * * 0" # Weekly Sunday 03:00 UTC
+  workflow_dispatch:
+
+jobs:
+  build-snapshot:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build deterministic compressed Anchor Catalog snapshot
+        run: |
+          mkdir -p dist
+          cargo run --release -p msync-cli -- catalog build catalog/seed-anchors.json --out dist/anchor-snapshot.json
+          cargo run --release -p msync-cli -- catalog build catalog/seed-anchors.json --out dist/anchor-snapshot.json.gz
+          (cd dist && sha256sum anchor-snapshot.json anchor-snapshot.json.gz > SHA256SUMS.txt)
+          cat dist/SHA256SUMS.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: anchor-catalog-snapshot
+          path: dist/

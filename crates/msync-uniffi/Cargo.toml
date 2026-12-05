@@ -1,0 +1,17 @@
+[package]
+name = "msync-uniffi"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+crate-type = ["rlib", "cdylib", "staticlib"]
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bin/uniffi-bindgen.rs"
+
+[dependencies]
+msync-ffi = { path = "../msync-ffi" }
+uniffi = { version = "0.28", features = ["cli"] }
