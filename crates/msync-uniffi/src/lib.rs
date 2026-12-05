@@ -123,6 +123,26 @@ pub fn decrypt_e2e_payload_base64(
     msync_ffi::decrypt_e2e_payload_base64(&secret, &salt_hex, &envelope_base64)
 }
 
+#[uniffi::export]
+pub fn verify_source_repo_index(request_json: String) -> String {
+    msync_ffi::verify_source_repo_index_json(&request_json)
+}
+
+#[uniffi::export]
+pub fn verify_source_plugin_bundle(request_json: String) -> String {
+    msync_ffi::verify_source_plugin_bundle_json(&request_json)
+}
+
+#[uniffi::export]
+pub fn build_source_plugin_request(request_json: String) -> String {
+    msync_ffi::build_source_plugin_request_json(&request_json)
+}
+
+#[uniffi::export]
+pub fn parse_source_plugin_response(request_json: String) -> String {
+    msync_ffi::parse_source_plugin_response_json(&request_json)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

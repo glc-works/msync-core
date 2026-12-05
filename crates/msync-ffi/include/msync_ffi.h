@@ -42,6 +42,12 @@ char *msync_encrypt_e2e_mse2_base64(const char *secret, const char *plaintext_ba
 char *msync_encrypt_e2e_payload_base64(const char *secret, const char *salt_hex, const char *plaintext_base64);
 char *msync_decrypt_e2e_payload_base64(const char *secret, const char *salt_hex, const char *envelope_base64);
 
+/* Portable non-APK separate-repo source plugins (Declarative JSON / HTML CSS-selector + Ed25519) */
+char *msync_verify_source_repo_index(const char *request_json);
+char *msync_verify_source_plugin_bundle(const char *request_json);
+char *msync_build_source_plugin_request(const char *request_json);
+char *msync_parse_source_plugin_response(const char *request_json);
+
 #ifdef __cplusplus
 }
 #endif

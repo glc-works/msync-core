@@ -23,6 +23,11 @@ use msync_profile::{
     ProfileRegistry, DEFAULT_PROFILE_ID,
 };
 use msync_protocol::{decode_ops_gzip, encode_ops_gzip, SyncOperation};
+use msync_sources::{
+    build_plugin_request, parse_plugin_response, sha256_hex, verify_plugin_bundle_hash,
+    verify_signed_repo_index, HttpResponseData, PluginAction, PluginBundle, SignedPluginRepoIndex,
+    SourcePluginKind, SourcePluginManifest,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CStr, CString};
@@ -49,6 +54,8 @@ pub enum FfiError {
     Archive(#[from] msync_migrate::ArchiveError),
     #[error("Profile error: {0}")]
     Profile(#[from] msync_profile::ProfileError),
+    #[error("Source plugin error: {0}")]
+    Source(#[from] msync_sources::SourceError),
 }
 
 #[derive(Debug, Serialize)]
@@ -495,6 +502,127 @@ pub fn decrypt_e2e_payload_base64(secret: &str, salt_hex: &str, envelope_base64:
     })())
 }
 
+// --- Portable non-APK source plugins (BYOR signed repo + sans-I/O JSON/HTML execution) ---
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifySourceRepoIndexRequest {
+    signed_index: SignedPluginRepoIndex,
+    #[serde(default)]
+    expected_signing_key_hex: Option<String>,
+    repo_allowed_hosts: Vec<String>,
+    #[serde(default)]
+    allow_nsfw: bool,
+}
+
+pub fn verify_source_repo_index_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let req: VerifySourceRepoIndexRequest = serde_json::from_str(request_json)?;
+        let policy = if req.allow_nsfw {
+            NsfwPolicy::Allow
+        } else {
+            NsfwPolicy::Block
+        };
+        let verified = verify_signed_repo_index(
+            &req.signed_index,
+            req.expected_signing_key_hex.as_deref(),
+            &req.repo_allowed_hosts,
+            policy,
+        )?;
+        Ok(verified)
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifySourcePluginBundleRequest {
+    bundle_json: String,
+    #[serde(default)]
+    expected_sha256_hex: Option<String>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct VerifySourcePluginBundleResponse {
+    manifest: SourcePluginManifest,
+    sha256_hex: String,
+    kind: SourcePluginKind,
+    bundle: PluginBundle,
+}
+
+pub fn verify_source_plugin_bundle_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let req: VerifySourcePluginBundleRequest = serde_json::from_str(request_json)?;
+        if let Some(ref expected) = req.expected_sha256_hex {
+            if !expected.trim().is_empty() {
+                verify_plugin_bundle_hash(req.bundle_json.as_bytes(), expected)?;
+            }
+        }
+        let digest = sha256_hex(req.bundle_json.as_bytes());
+        let bundle: PluginBundle = serde_json::from_str(&req.bundle_json)?;
+        bundle.validate()?;
+        let kind = match &bundle {
+            PluginBundle::DeclarativeJson(_) => SourcePluginKind::DeclarativeJson,
+            PluginBundle::DeclarativeHtml(_) => SourcePluginKind::DeclarativeHtml,
+        };
+        let manifest = bundle.manifest().clone();
+        Ok(VerifySourcePluginBundleResponse {
+            manifest,
+            sha256_hex: digest,
+            kind,
+            bundle,
+        })
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct BuildSourcePluginRequestInput {
+    bundle: PluginBundle,
+    #[serde(default)]
+    allow_nsfw: bool,
+    action: PluginAction,
+}
+
+pub fn build_source_plugin_request_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let req: BuildSourcePluginRequestInput = serde_json::from_str(request_json)?;
+        let policy = if req.allow_nsfw {
+            NsfwPolicy::Allow
+        } else {
+            NsfwPolicy::Block
+        };
+        let spec = build_plugin_request(&req.bundle, policy, &req.action)?;
+        Ok(spec)
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ParseSourcePluginResponseInput {
+    bundle: PluginBundle,
+    action: PluginAction,
+    request_url: String,
+    status: u16,
+    body: String,
+}
+
+pub fn parse_source_plugin_response_json(request_json: &str) -> String {
+    to_envelope_json((|| {
+        let req: ParseSourcePluginResponseInput = serde_json::from_str(request_json)?;
+        let parsed = parse_plugin_response(
+            &req.bundle,
+            &req.action,
+            &req.request_url,
+            &HttpResponseData {
+                status: req.status,
+                body: req.body,
+            },
+        )?;
+        Ok(parsed)
+    })())
+}
+
 // --- C ABI exports for HarmonyOS NEXT (NAPI C++), iOS Swift, Android JNA/JNI, & Desktop ---
 
 fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {
@@ -728,6 +856,38 @@ pub extern "C" fn msync_pair_downloads(request_json: *const c_char) -> *mut c_ch
     into_c_string(pair_downloads_json(input))
 }
 
+#[no_mangle]
+pub extern "C" fn msync_verify_source_repo_index(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(verify_source_repo_index_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_verify_source_plugin_bundle(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(verify_source_plugin_bundle_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_build_source_plugin_request(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(build_source_plugin_request_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_parse_source_plugin_response(request_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(request_json) else {
+        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+    };
+    into_c_string(parse_source_plugin_response_json(input))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -838,5 +998,142 @@ mod tests {
         let dec_val: serde_json::Value = serde_json::from_str(&dec_json).unwrap();
         assert_eq!(dec_val["ok"], true);
         assert_eq!(dec_val["data"].as_str().unwrap(), plain_b64);
+    }
+
+    #[test]
+    fn source_plugin_signed_repo_and_html_sans_io_round_trip_via_ffi() {
+        use msync_sources::{
+            sign_repo_index, DeclarativeHtmlPluginConfig, HtmlChapterSelectors, HtmlPageSelectors,
+            HtmlSearchSelectors, PluginRepoEntry, PluginRepoIndex, REPO_SCHEMA_VERSION,
+        };
+
+        let bundle = PluginBundle::DeclarativeHtml(Box::new(DeclarativeHtmlPluginConfig {
+            manifest: SourcePluginManifest {
+                plugin_id: "demo-html-en".into(),
+                name: "Demo HTML".into(),
+                lang: "en".into(),
+                version: "1.0.0".into(),
+                abi_version: 1,
+                is_nsfw: false,
+                allowed_hosts: vec!["demo.example.org".into()],
+                max_requests_per_minute: 30,
+            },
+            base_url: "https://demo.example.org".into(),
+            search_url_template: "https://demo.example.org/search?q={query}&p={page}".into(),
+            chapters_url_template: Some("https://demo.example.org/series/{mangaId}".into()),
+            pages_url_template: Some("https://demo.example.org/read/{chapterId}".into()),
+            search: HtmlSearchSelectors {
+                item: ".card".into(),
+                title: ".title".into(),
+                url: "a".into(),
+                author: None,
+                cover: Some("img".into()),
+                cover_attr: None,
+                tags: Some(".tag".into()),
+                next_page: None,
+            },
+            chapters: HtmlChapterSelectors {
+                item: ".ch".into(),
+                name: "a".into(),
+                url: "a".into(),
+                scanlator: None,
+            },
+            pages: HtmlPageSelectors {
+                image: ".reader img".into(),
+                image_attr: None,
+            },
+            headers: BTreeMap::new(),
+        }));
+        let bundle_json = serde_json::to_string(&bundle).unwrap();
+        let digest = sha256_hex(bundle_json.as_bytes());
+
+        // Verify bundle hash via FFI
+        let verify_bundle_req = serde_json::json!({
+            "bundleJson": bundle_json,
+            "expectedSha256Hex": digest,
+        })
+        .to_string();
+        let verified_bundle: serde_json::Value =
+            serde_json::from_str(&verify_source_plugin_bundle_json(&verify_bundle_req)).unwrap();
+        assert_eq!(verified_bundle["ok"], true);
+        assert_eq!(verified_bundle["data"]["kind"], "declarative_html");
+
+        // Tampered hash must fail
+        let bad_bundle_req = serde_json::json!({
+            "bundleJson": bundle_json,
+            "expectedSha256Hex": "0".repeat(64),
+        })
+        .to_string();
+        let bad_bundle: serde_json::Value =
+            serde_json::from_str(&verify_source_plugin_bundle_json(&bad_bundle_req)).unwrap();
+        assert_eq!(bad_bundle["ok"], false);
+
+        // Sign repo index with deterministic test seed
+        let seed = [42u8; 32];
+        let pub_hex = hex::encode(
+            ed25519_dalek::SigningKey::from_bytes(&seed)
+                .verifying_key()
+                .as_bytes(),
+        );
+        let repo_index = PluginRepoIndex {
+            schema_version: REPO_SCHEMA_VERSION,
+            repo_id: "community-demo".into(),
+            name: "Community Demo Repo".into(),
+            website: Some("https://repo.example.org".into()),
+            signing_key_hex: pub_hex.clone(),
+            updated_at_ms: 1_700_000_000_000,
+            plugins: vec![PluginRepoEntry {
+                manifest: bundle.manifest().clone(),
+                kind: SourcePluginKind::DeclarativeHtml,
+                plugin_url: "https://repo.example.org/plugins/demo-html-en.msync-src.json".into(),
+                sha256_hex: digest,
+            }],
+        };
+        let signed = sign_repo_index(&repo_index, &seed).unwrap();
+        let verify_repo_req = serde_json::json!({
+            "signedIndex": signed,
+            "expectedSigningKeyHex": pub_hex,
+            "repoAllowedHosts": ["repo.example.org"],
+            "allowNsfw": false
+        })
+        .to_string();
+        let verified_repo: serde_json::Value =
+            serde_json::from_str(&verify_source_repo_index_json(&verify_repo_req)).unwrap();
+        assert_eq!(verified_repo["ok"], true);
+        assert_eq!(
+            verified_repo["data"]["plugins"].as_array().unwrap().len(),
+            1
+        );
+
+        // Sans-I/O request + response via FFI
+        let build_req = serde_json::json!({
+            "bundle": bundle,
+            "allowNsfw": false,
+            "action": { "action": "search", "query": "frieren", "page": 1 }
+        })
+        .to_string();
+        let built: serde_json::Value =
+            serde_json::from_str(&build_source_plugin_request_json(&build_req)).unwrap();
+        assert_eq!(built["ok"], true);
+        let req_url = built["data"]["url"].as_str().unwrap().to_string();
+        assert_eq!(req_url, "https://demo.example.org/search?q=frieren&p=1");
+
+        let html = r#"<div class="card"><a href="/series/frieren"><span class="title">Frieren</span></a><img data-src="/cov.jpg"/><span class="tag">Fantasi</span></div>"#;
+        let parse_req = serde_json::json!({
+            "bundle": bundle,
+            "action": { "action": "search", "query": "frieren", "page": 1 },
+            "requestUrl": req_url,
+            "status": 200,
+            "body": html
+        })
+        .to_string();
+        let parsed: serde_json::Value =
+            serde_json::from_str(&parse_source_plugin_response_json(&parse_req)).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["data"]["page"]["items"][0]["title"], "Frieren");
+        assert_eq!(
+            parsed["data"]["page"]["items"][0]["canonicalTags"][0],
+            "fantasy"
+        );
     }
 }

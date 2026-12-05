@@ -148,3 +148,23 @@ pub fn pack_cbz_bytes(pages_json: &str, meta_json: &str) -> Result<Vec<u8>, JsVa
 pub fn pair_downloads(request_json: &str) -> String {
     msync_ffi::pair_downloads_json(request_json)
 }
+
+#[wasm_bindgen]
+pub fn verify_source_repo_index(request_json: &str) -> String {
+    msync_ffi::verify_source_repo_index_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn verify_source_plugin_bundle(request_json: &str) -> String {
+    msync_ffi::verify_source_plugin_bundle_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn build_source_plugin_request(request_json: &str) -> String {
+    msync_ffi::build_source_plugin_request_json(request_json)
+}
+
+#[wasm_bindgen]
+pub fn parse_source_plugin_response(request_json: &str) -> String {
+    msync_ffi::parse_source_plugin_response_json(request_json)
+}

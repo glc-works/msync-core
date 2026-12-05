@@ -10,8 +10,12 @@ name = "msync"
 path = "src/main.rs"
 
 [dependencies]
+ed25519-dalek.workspace = true
 flate2.workspace = true
+hex.workspace = true
 msync-canon = { path = "../msync-canon" }
 msync-migrate = { path = "../msync-migrate" }
 msync-profile = { path = "../msync-profile" }
+msync-sources = { path = "../msync-sources" }
+rand.workspace = true
 serde_json.workspace = true

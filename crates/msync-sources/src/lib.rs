@@ -7,6 +7,19 @@
 //! - Per-plugin sliding-window rate limiting
 //! - Zero anti-bot/CAPTCHA bypass (interactive challenges return `ChallengeRequired` for host WebView)
 
+pub mod html;
+pub mod repo;
+
+pub use html::{
+    resolve_relative_url, DeclarativeHtmlPluginConfig, DeclarativeHtmlSourcePlugin,
+    HtmlChapterSelectors, HtmlPageSelectors, HtmlSearchSelectors,
+};
+pub use repo::{
+    sha256_hex, sign_repo_index, verify_plugin_bundle_hash, verify_signed_repo_index,
+    PluginRepoEntry, PluginRepoIndex, SignedPluginRepoIndex, SourcePluginKind, VerifiedPluginRepo,
+    REPO_SCHEMA_VERSION,
+};
+
 use msync_canon::TagNormalizer;
 use msync_profile::NsfwPolicy;
 use serde::{Deserialize, Serialize};
@@ -23,6 +36,8 @@ pub enum SourceError {
     UnsupportedAbi(u32),
     #[error("Invalid plugin manifest: {0}")]
     InvalidManifest(String),
+    #[error("Signature or integrity verification failed: {0}")]
+    SignatureInvalid(String),
     #[error("Plugin not found: {0}")]
     PluginNotFound(String),
     #[error("NSFW source '{0}' is blocked by active profile policy")]
@@ -105,14 +120,17 @@ pub struct SourcePageList {
     pub page_urls: Vec<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HttpRequestSpec {
     pub method: String,
     pub url: String,
+    #[serde(default)]
     pub headers: BTreeMap<String, String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct HttpResponseData {
     pub status: u16,
     pub body: String,
@@ -255,21 +273,110 @@ pub struct DeclarativeJsonSourcePlugin {
     config: DeclarativeJsonPluginConfig,
 }
 
+pub(crate) fn url_encode(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            out.push(b as char);
+        } else {
+            out.push_str(&format!("%{b:02X}"));
+        }
+    }
+    out
+}
+
+pub(crate) fn detect_challenge_response(
+    url: &str,
+    resp: &HttpResponseData,
+) -> Result<(), SourceError> {
+    if resp.status == 403 || resp.status == 503 {
+        let lower = resp.body.to_ascii_lowercase();
+        if lower.contains("cf-challenge")
+            || lower.contains("just a moment")
+            || lower.contains("turnstile")
+            || lower.contains("attention required")
+        {
+            let host = url
+                .trim()
+                .strip_prefix("https://")
+                .and_then(|r| r.split(['/', '?', '#']).next())
+                .unwrap_or(url)
+                .to_ascii_lowercase();
+            return Err(SourceError::ChallengeRequired(host));
+        }
+    }
+    Ok(())
+}
+
 impl DeclarativeJsonSourcePlugin {
     pub fn new(config: DeclarativeJsonPluginConfig) -> Self {
         Self { config }
     }
 
-    fn url_encode(input: &str) -> String {
-        let mut out = String::with_capacity(input.len());
-        for b in input.bytes() {
-            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
-                out.push(b as char);
-            } else {
-                out.push_str(&format!("%{b:02X}"));
-            }
+    pub fn build_search_request(
+        &self,
+        query: &str,
+        page: u32,
+    ) -> Result<HttpRequestSpec, SourceError> {
+        let url = self
+            .config
+            .search_url_template
+            .replace("{query}", &url_encode(query))
+            .replace("{page}", &page.to_string());
+        validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
+        Ok(HttpRequestSpec {
+            method: "GET".into(),
+            url,
+            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+        })
+    }
+
+    pub fn build_chapters_request(&self, manga_id: &str) -> Result<HttpRequestSpec, SourceError> {
+        let url = self
+            .config
+            .chapters_url_template
+            .replace("{mangaId}", &url_encode(manga_id));
+        validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
+        Ok(HttpRequestSpec {
+            method: "GET".into(),
+            url,
+            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+        })
+    }
+
+    pub fn build_pages_request(&self, chapter_id: &str) -> Result<HttpRequestSpec, SourceError> {
+        let url = self
+            .config
+            .pages_url_template
+            .replace("{chapterId}", &url_encode(chapter_id));
+        validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
+        Ok(HttpRequestSpec {
+            method: "GET".into(),
+            url,
+            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+        })
+    }
+
+    pub fn parse_search_json(&self, body: &str) -> Result<SourceSearchPage, SourceError> {
+        let mut parsed: SourceSearchPage =
+            serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))?;
+        for item in &mut parsed.items {
+            item.canonical_tags = TagNormalizer::canonicalize_list(&item.canonical_tags);
         }
-        out
+        Ok(parsed)
+    }
+
+    pub fn parse_chapters_json(&self, body: &str) -> Result<Vec<SourceChapterItem>, SourceError> {
+        serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))
+    }
+
+    pub fn parse_pages_json(&self, body: &str) -> Result<SourcePageList, SourceError> {
+        let parsed: SourcePageList =
+            serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))?;
+        for page_url in &parsed.page_urls {
+            validate_sandboxed_url(page_url, &self.config.manifest.allowed_hosts)?;
+        }
+        Ok(parsed)
     }
 }
 
@@ -284,28 +391,15 @@ impl ContentSourceProvider for DeclarativeJsonSourcePlugin {
         page: u32,
         http: &dyn SandboxedHttpClient,
     ) -> Result<SourceSearchPage, SourceError> {
-        let url = self
-            .config
-            .search_url_template
-            .replace("{query}", &Self::url_encode(query))
-            .replace("{page}", &page.to_string());
-        let resp = http.execute(&HttpRequestSpec {
-            method: "GET".into(),
-            url,
-            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
-        })?;
+        let req = self.build_search_request(query, page)?;
+        let resp = http.execute(&req)?;
         if resp.status < 200 || resp.status >= 300 {
             return Err(SourceError::Runtime(format!(
                 "Search failed with HTTP {}",
                 resp.status
             )));
         }
-        let mut parsed: SourceSearchPage =
-            serde_json::from_str(&resp.body).map_err(|e| SourceError::Runtime(e.to_string()))?;
-        for item in &mut parsed.items {
-            item.canonical_tags = TagNormalizer::canonicalize_list(&item.canonical_tags);
-        }
-        Ok(parsed)
+        self.parse_search_json(&resp.body)
     }
 
     fn chapters(
@@ -313,22 +407,15 @@ impl ContentSourceProvider for DeclarativeJsonSourcePlugin {
         manga_id: &str,
         http: &dyn SandboxedHttpClient,
     ) -> Result<Vec<SourceChapterItem>, SourceError> {
-        let url = self
-            .config
-            .chapters_url_template
-            .replace("{mangaId}", &Self::url_encode(manga_id));
-        let resp = http.execute(&HttpRequestSpec {
-            method: "GET".into(),
-            url,
-            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
-        })?;
+        let req = self.build_chapters_request(manga_id)?;
+        let resp = http.execute(&req)?;
         if resp.status < 200 || resp.status >= 300 {
             return Err(SourceError::Runtime(format!(
                 "Chapters failed with HTTP {}",
                 resp.status
             )));
         }
-        serde_json::from_str(&resp.body).map_err(|e| SourceError::Runtime(e.to_string()))
+        self.parse_chapters_json(&resp.body)
     }
 
     fn pages(
@@ -336,27 +423,170 @@ impl ContentSourceProvider for DeclarativeJsonSourcePlugin {
         chapter_id: &str,
         http: &dyn SandboxedHttpClient,
     ) -> Result<SourcePageList, SourceError> {
-        let url = self
-            .config
-            .pages_url_template
-            .replace("{chapterId}", &Self::url_encode(chapter_id));
-        let resp = http.execute(&HttpRequestSpec {
-            method: "GET".into(),
-            url,
-            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
-        })?;
+        let req = self.build_pages_request(chapter_id)?;
+        let resp = http.execute(&req)?;
         if resp.status < 200 || resp.status >= 300 {
             return Err(SourceError::Runtime(format!(
                 "Pages failed with HTTP {}",
                 resp.status
             )));
         }
-        let parsed: SourcePageList =
-            serde_json::from_str(&resp.body).map_err(|e| SourceError::Runtime(e.to_string()))?;
-        for page_url in &parsed.page_urls {
-            validate_sandboxed_url(page_url, &self.config.manifest.allowed_hosts)?;
+        self.parse_pages_json(&resp.body)
+    }
+}
+
+/// Portable non-APK plugin bundle distributed by separate BYOR repositories (`.msync-src.json`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginBundle {
+    DeclarativeJson(DeclarativeJsonPluginConfig),
+    DeclarativeHtml(Box<DeclarativeHtmlPluginConfig>),
+}
+
+impl PluginBundle {
+    pub fn manifest(&self) -> &SourcePluginManifest {
+        match self {
+            Self::DeclarativeJson(cfg) => &cfg.manifest,
+            Self::DeclarativeHtml(cfg) => &cfg.manifest,
         }
-        Ok(parsed)
+    }
+
+    pub fn validate(&self) -> Result<(), SourceError> {
+        let m = self.manifest();
+        if m.abi_version != PLUGIN_ABI_VERSION {
+            return Err(SourceError::UnsupportedAbi(m.abi_version));
+        }
+        if m.plugin_id.trim().is_empty() || m.allowed_hosts.is_empty() {
+            return Err(SourceError::InvalidManifest(
+                "pluginId and allowedHosts must be non-empty".into(),
+            ));
+        }
+        match self {
+            Self::DeclarativeJson(cfg) => {
+                // Validate template origins when placeholders are substituted with dummy slugs.
+                let plugin = DeclarativeJsonSourcePlugin::new(cfg.clone());
+                plugin.build_search_request("test", 1)?;
+                plugin.build_chapters_request("test")?;
+                plugin.build_pages_request("test")?;
+            }
+            Self::DeclarativeHtml(cfg) => {
+                DeclarativeHtmlSourcePlugin::new((**cfg).clone()).validate()?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn into_provider(self) -> Result<Box<dyn ContentSourceProvider>, SourceError> {
+        self.validate()?;
+        Ok(match self {
+            Self::DeclarativeJson(cfg) => Box::new(DeclarativeJsonSourcePlugin::new(cfg)),
+            Self::DeclarativeHtml(cfg) => Box::new(DeclarativeHtmlSourcePlugin::new(*cfg)),
+        })
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "action", rename_all = "snake_case")]
+pub enum PluginAction {
+    Search {
+        query: String,
+        page: u32,
+    },
+    Chapters {
+        #[serde(rename = "mangaId", alias = "manga_id")]
+        manga_id: String,
+    },
+    Pages {
+        #[serde(rename = "chapterId", alias = "chapter_id")]
+        chapter_id: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum PluginParsedOutput {
+    Search { page: SourceSearchPage },
+    Chapters { chapters: Vec<SourceChapterItem> },
+    Pages { pages: SourcePageList },
+}
+
+/// Sans-I/O request builder: enforces `NsfwPolicy`, manifest validity, HTTPS-only, and SSRF/host
+/// allowlist rules before returning the exact `HttpRequestSpec` for the host runtime to fetch.
+pub fn build_plugin_request(
+    bundle: &PluginBundle,
+    nsfw_policy: NsfwPolicy,
+    action: &PluginAction,
+) -> Result<HttpRequestSpec, SourceError> {
+    bundle.validate()?;
+    let m = bundle.manifest();
+    if m.is_nsfw && nsfw_policy == NsfwPolicy::Block {
+        return Err(SourceError::NsfwBlocked(m.plugin_id.clone()));
+    }
+    match bundle {
+        PluginBundle::DeclarativeJson(cfg) => {
+            let p = DeclarativeJsonSourcePlugin::new(cfg.clone());
+            match action {
+                PluginAction::Search { query, page } => p.build_search_request(query, *page),
+                PluginAction::Chapters { manga_id } => p.build_chapters_request(manga_id),
+                PluginAction::Pages { chapter_id } => p.build_pages_request(chapter_id),
+            }
+        }
+        PluginBundle::DeclarativeHtml(cfg) => {
+            let p = DeclarativeHtmlSourcePlugin::new((**cfg).clone());
+            match action {
+                PluginAction::Search { query, page } => p.build_search_request(query, *page),
+                PluginAction::Chapters { manga_id } => p.build_chapters_request(manga_id),
+                PluginAction::Pages { chapter_id } => p.build_pages_request(chapter_id),
+            }
+        }
+    }
+}
+
+/// Sans-I/O response parser: detects Cloudflare/Turnstile challenges (without bypassing),
+/// parses JSON or HTML CSS selectors, normalizes tags/chapters, and validates extracted URLs.
+pub fn parse_plugin_response(
+    bundle: &PluginBundle,
+    action: &PluginAction,
+    request_url: &str,
+    response: &HttpResponseData,
+) -> Result<PluginParsedOutput, SourceError> {
+    validate_sandboxed_url(request_url, &bundle.manifest().allowed_hosts)?;
+    detect_challenge_response(request_url, response)?;
+    if response.status < 200 || response.status >= 300 {
+        return Err(SourceError::Runtime(format!(
+            "Upstream returned HTTP {}",
+            response.status
+        )));
+    }
+    match bundle {
+        PluginBundle::DeclarativeJson(cfg) => {
+            let p = DeclarativeJsonSourcePlugin::new(cfg.clone());
+            match action {
+                PluginAction::Search { .. } => Ok(PluginParsedOutput::Search {
+                    page: p.parse_search_json(&response.body)?,
+                }),
+                PluginAction::Chapters { .. } => Ok(PluginParsedOutput::Chapters {
+                    chapters: p.parse_chapters_json(&response.body)?,
+                }),
+                PluginAction::Pages { .. } => Ok(PluginParsedOutput::Pages {
+                    pages: p.parse_pages_json(&response.body)?,
+                }),
+            }
+        }
+        PluginBundle::DeclarativeHtml(cfg) => {
+            let p = DeclarativeHtmlSourcePlugin::new((**cfg).clone());
+            match action {
+                PluginAction::Search { .. } => Ok(PluginParsedOutput::Search {
+                    page: p.parse_search_html(&response.body)?,
+                }),
+                PluginAction::Chapters { .. } => Ok(PluginParsedOutput::Chapters {
+                    chapters: p.parse_chapters_html(&response.body)?,
+                }),
+                PluginAction::Pages { chapter_id } => Ok(PluginParsedOutput::Pages {
+                    pages: p.parse_pages_html(chapter_id, &response.body)?,
+                }),
+            }
+        }
     }
 }
 
@@ -632,6 +862,270 @@ mod tests {
         assert!(matches!(
             validate_sandboxed_url("https://example-manga.org\\@127.0.0.1/", &allowed),
             Err(SourceError::HostNotAllowed { .. })
+        ));
+    }
+
+    #[test]
+    fn declarative_html_plugin_parses_search_chapters_and_pages_with_sandboxing() {
+        let html_cfg = DeclarativeHtmlPluginConfig {
+            manifest: SourcePluginManifest {
+                plugin_id: "id.demo.html".into(),
+                name: "Demo HTML Portal".into(),
+                lang: "id".into(),
+                version: "1.0.0".into(),
+                abi_version: PLUGIN_ABI_VERSION,
+                is_nsfw: false,
+                allowed_hosts: vec![
+                    "demo-reader.example".into(),
+                    "cdn.demo-reader.example".into(),
+                ],
+                max_requests_per_minute: 30,
+            },
+            base_url: "https://demo-reader.example".into(),
+            search_url_template: "https://demo-reader.example/search?q={query}&p={page}".into(),
+            chapters_url_template: None,
+            pages_url_template: None,
+            headers: BTreeMap::new(),
+            search: HtmlSearchSelectors {
+                item: ".manga-card".into(),
+                title: ".title".into(),
+                url: "a.link".into(),
+                cover: Some("img.cover".into()),
+                cover_attr: None,
+                author: Some(".author".into()),
+                tags: Some(".tag".into()),
+                next_page: Some("a.next-page".into()),
+            },
+            chapters: HtmlChapterSelectors {
+                item: "li.ch-row".into(),
+                name: "a.ch-link".into(),
+                url: "a.ch-link".into(),
+                scanlator: Some(".group".into()),
+            },
+            pages: HtmlPageSelectors {
+                image: "#reader img.page".into(),
+                image_attr: None,
+            },
+        };
+
+        let bundle = PluginBundle::DeclarativeHtml(Box::new(html_cfg));
+        let search_action = PluginAction::Search {
+            query: "solo leveling".into(),
+            page: 1,
+        };
+        let req = build_plugin_request(&bundle, NsfwPolicy::Block, &search_action).unwrap();
+        assert_eq!(
+            req.url,
+            "https://demo-reader.example/search?q=solo%20leveling&p=1"
+        );
+
+        let search_html = r#"
+            <div class="manga-card">
+                <a class="link" href="/series/solo-leveling">
+                    <span class="title">Solo Leveling</span>
+                </a>
+                <img class="cover" data-src="//cdn.demo-reader.example/covers/sl.jpg" src="data:image/gif;base64,R0lGODlhAQABAAAAACw=" />
+                <span class="author">Chugong</span>
+                <span class="tag">Aksi</span>
+                <span class="tag">Fantasi</span>
+            </div>
+            <a class="next-page" href="/search?p=2">Next</a>
+        "#;
+        let parsed = parse_plugin_response(
+            &bundle,
+            &search_action,
+            &req.url,
+            &HttpResponseData {
+                status: 200,
+                body: search_html.into(),
+            },
+        )
+        .unwrap();
+        match parsed {
+            PluginParsedOutput::Search { page } => {
+                assert!(page.has_next_page);
+                assert_eq!(page.items.len(), 1);
+                assert_eq!(
+                    page.items[0].url,
+                    "https://demo-reader.example/series/solo-leveling"
+                );
+                assert_eq!(
+                    page.items[0].thumbnail_url.as_deref(),
+                    Some("https://cdn.demo-reader.example/covers/sl.jpg")
+                );
+                assert_eq!(page.items[0].canonical_tags, vec!["action", "fantasy"]);
+            }
+            _ => panic!("expected Search output"),
+        }
+
+        // Chapters parsing + Indonesian decimal chapter normalization
+        let ch_action = PluginAction::Chapters {
+            manga_id: "/series/solo-leveling".into(),
+        };
+        let ch_req = build_plugin_request(&bundle, NsfwPolicy::Block, &ch_action).unwrap();
+        assert_eq!(
+            ch_req.url,
+            "https://demo-reader.example/series/solo-leveling"
+        );
+        let ch_html = r#"
+            <ul>
+                <li class="ch-row"><a class="ch-link" href="/read/sl-12-5">Vol. 2 Bab 12,5</a><span class="group">IndoScans</span></li>
+                <li class="ch-row"><a class="ch-link" href="/read/sl-extra">Extra: Omake</a></li>
+            </ul>
+        "#;
+        let ch_out = parse_plugin_response(
+            &bundle,
+            &ch_action,
+            &ch_req.url,
+            &HttpResponseData {
+                status: 200,
+                body: ch_html.into(),
+            },
+        )
+        .unwrap();
+        match ch_out {
+            PluginParsedOutput::Chapters { chapters } => {
+                assert_eq!(chapters.len(), 2);
+                assert_eq!(chapters[0].chapter_number, Some(12.5));
+                assert_eq!(chapters[0].scanlator.as_deref(), Some("IndoScans"));
+                assert_eq!(chapters[1].chapter_number, None);
+            }
+            _ => panic!("expected Chapters output"),
+        }
+
+        // Pages parsing & untrusted host rejection
+        let pg_action = PluginAction::Pages {
+            chapter_id: "/read/sl-12-5".into(),
+        };
+        let pg_req = build_plugin_request(&bundle, NsfwPolicy::Block, &pg_action).unwrap();
+        let pg_html = r#"
+            <div id="reader">
+                <img class="page" data-lazy-src="https://cdn.demo-reader.example/p/1.webp" />
+                <img class="page" src="https://cdn.demo-reader.example/p/2.webp" />
+            </div>
+        "#;
+        let pg_out = parse_plugin_response(
+            &bundle,
+            &pg_action,
+            &pg_req.url,
+            &HttpResponseData {
+                status: 200,
+                body: pg_html.into(),
+            },
+        )
+        .unwrap();
+        match pg_out {
+            PluginParsedOutput::Pages { pages } => {
+                assert_eq!(pages.page_urls.len(), 2);
+            }
+            _ => panic!("expected Pages output"),
+        }
+
+        // Cloudflare challenge must return ChallengeRequired (zero bypass)
+        let cf_err = parse_plugin_response(
+            &bundle,
+            &pg_action,
+            &pg_req.url,
+            &HttpResponseData {
+                status: 403,
+                body:
+                    "<html><title>Just a moment...</title><div class=\"cf-challenge\"></div></html>"
+                        .into(),
+            },
+        );
+        assert_eq!(
+            cf_err,
+            Err(SourceError::ChallengeRequired("demo-reader.example".into()))
+        );
+    }
+
+    #[test]
+    fn signed_separate_plugin_repo_verifies_ed25519_sha256_and_enforces_nsfw_policy() {
+        use ed25519_dalek::SigningKey;
+
+        let seed = [42u8; 32];
+        let pub_hex = hex::encode(SigningKey::from_bytes(&seed).verifying_key().as_bytes());
+
+        let bundle_bytes = br#"{"kind":"declarative_json","manifest":{"pluginId":"community.sfw","name":"SFW Src","lang":"en","version":"1.0.0","allowedHosts":["api.community.example"]},"searchUrlTemplate":"https://api.community.example/s?q={query}&p={page}","chaptersUrlTemplate":"https://api.community.example/c/{mangaId}","pagesUrlTemplate":"https://api.community.example/p/{chapterId}"}"#;
+        let digest = sha256_hex(bundle_bytes);
+
+        let index = PluginRepoIndex {
+            schema_version: REPO_SCHEMA_VERSION,
+            repo_id: "community-repo".into(),
+            name: "Community Portable Repo".into(),
+            website: Some("https://repo.community.example".into()),
+            signing_key_hex: pub_hex.clone(),
+            updated_at_ms: 1_735_000_000_000,
+            plugins: vec![
+                PluginRepoEntry {
+                    manifest: SourcePluginManifest {
+                        plugin_id: "community.sfw".into(),
+                        name: "SFW Src".into(),
+                        lang: "en".into(),
+                        version: "1.0.0".into(),
+                        abi_version: PLUGIN_ABI_VERSION,
+                        is_nsfw: false,
+                        allowed_hosts: vec!["api.community.example".into()],
+                        max_requests_per_minute: 30,
+                    },
+                    kind: SourcePluginKind::DeclarativeJson,
+                    plugin_url: "https://repo.community.example/plugins/sfw.msync-src.json".into(),
+                    sha256_hex: digest.clone(),
+                },
+                PluginRepoEntry {
+                    manifest: SourcePluginManifest {
+                        plugin_id: "community.nsfw".into(),
+                        name: "NSFW Src".into(),
+                        lang: "en".into(),
+                        version: "1.0.0".into(),
+                        abi_version: PLUGIN_ABI_VERSION,
+                        is_nsfw: true,
+                        allowed_hosts: vec!["nsfw.community.example".into()],
+                        max_requests_per_minute: 30,
+                    },
+                    kind: SourcePluginKind::DeclarativeHtml,
+                    plugin_url: "https://repo.community.example/plugins/nsfw.msync-src.json".into(),
+                    sha256_hex: digest.clone(),
+                },
+            ],
+        };
+
+        let signed = sign_repo_index(&index, &seed).unwrap();
+        let repo_hosts = vec!["repo.community.example".to_string()];
+
+        // Safe profile hides NSFW entries automatically
+        let verified_safe =
+            verify_signed_repo_index(&signed, Some(&pub_hex), &repo_hosts, NsfwPolicy::Block)
+                .unwrap();
+        assert_eq!(verified_safe.plugins.len(), 1);
+        assert_eq!(verified_safe.plugins[0].manifest.plugin_id, "community.sfw");
+
+        // Vault profile with NsfwPolicy::Allow sees both
+        let verified_vault =
+            verify_signed_repo_index(&signed, Some(&pub_hex), &repo_hosts, NsfwPolicy::Allow)
+                .unwrap();
+        assert_eq!(verified_vault.plugins.len(), 2);
+
+        // Tampered payload fails Ed25519 signature check
+        let mut tampered = signed.clone();
+        tampered.payload_json = tampered.payload_json.replace("SFW Src", "Evil Src");
+        assert!(matches!(
+            verify_signed_repo_index(&tampered, Some(&pub_hex), &repo_hosts, NsfwPolicy::Block),
+            Err(SourceError::SignatureInvalid(_))
+        ));
+
+        // Wrong pinned key fails immediately
+        let wrong_key = "00".repeat(32);
+        assert!(matches!(
+            verify_signed_repo_index(&signed, Some(&wrong_key), &repo_hosts, NsfwPolicy::Block),
+            Err(SourceError::SignatureInvalid(_))
+        ));
+
+        // Plugin SHA-256 content verification
+        assert!(verify_plugin_bundle_hash(bundle_bytes, &digest).is_ok());
+        assert!(matches!(
+            verify_plugin_bundle_hash(b"tampered", &digest),
+            Err(SourceError::SignatureInvalid(_))
         ));
     }
 }

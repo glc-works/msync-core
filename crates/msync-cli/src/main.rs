@@ -7,6 +7,7 @@
 //! - `msync e2e decrypt <in.mse2> --passphrase <secret> --out <out>` — decrypt MSE2 file.
 //! - `msync tag <raw-tag>` / `msync chapter <name>` — normalize EN/ID/romaji tags & chapter numbers.
 
+use ed25519_dalek::SigningKey;
 use flate2::write::GzEncoder;
 use flate2::Compression;
 use msync_canon::{
@@ -17,7 +18,12 @@ use msync_migrate::{
     compact_loose_folder_to_cbz, decode_tachibk, export_works_to_tachibk, import_tachibk,
     scan_and_pair_downloads_dir, ChapterArchiveMeta, ExportWorkInput,
 };
-use msync_profile::{decrypt_sync_payload_mse2, encrypt_sync_payload_mse2};
+use msync_profile::{decrypt_sync_payload_mse2, encrypt_sync_payload_mse2, NsfwPolicy};
+use msync_sources::{
+    sha256_hex, sign_repo_index, verify_signed_repo_index, PluginBundle, PluginRepoIndex,
+    SignedPluginRepoIndex,
+};
+use rand::RngCore;
 use std::env;
 use std::fs;
 use std::io::Write;
@@ -127,6 +133,10 @@ fn print_usage() {
            msync catalog enrich <works.json> --catalog <snapshot.json> [--out <enriched.json>]\n  \
            msync e2e encrypt <input> --passphrase <secret> --out <output.mse2>\n  \
            msync e2e decrypt <input.mse2> --passphrase <secret> --out <output>\n  \
+           msync plugin keygen\n  \
+           msync plugin hash <bundle.msync-src.json>\n  \
+           msync plugin sign-repo <unsigned-index.json> --seed-hex <64-hex> --out <index.json>\n  \
+           msync plugin verify-repo <index.json> --allowed-host <host> [--key-hex <64-hex>] [--allow-nsfw]\n  \
            msync tag <raw-tag>\n  \
            msync chapter <chapter-name>",
         env!("CARGO_PKG_VERSION")
@@ -386,6 +396,117 @@ fn run(args: &[String]) -> Result<(), String> {
                 _ => Err("Unknown catalog subcommand (expected 'build' or 'enrich')".into()),
             }
         }
+        "plugin" => {
+            let sub = args.get(1).map(String::as_str).unwrap_or("");
+            match sub {
+                "keygen" => {
+                    let mut seed = [0u8; 32];
+                    rand::thread_rng().fill_bytes(&mut seed);
+                    let signing = SigningKey::from_bytes(&seed);
+                    let pub_hex = hex::encode(signing.verifying_key().as_bytes());
+                    let seed_hex = hex::encode(seed);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "signingKeyHex": pub_hex,
+                            "privateSeedHex": seed_hex,
+                            "warning": "Store privateSeedHex as a CI secret (MSYNC_REPO_SEED_HEX); publish only signingKeyHex."
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                "hash" => {
+                    let path = args.get(2).ok_or_else(|| {
+                        "Usage: msync plugin hash <bundle.msync-src.json>".to_string()
+                    })?;
+                    let raw = fs::read(path).map_err(|e| format!("Failed reading {path}: {e}"))?;
+                    let bundle: PluginBundle = serde_json::from_slice(&raw)
+                        .map_err(|e| format!("Invalid plugin bundle JSON: {e}"))?;
+                    bundle.validate().map_err(|e| e.to_string())?;
+                    let digest = sha256_hex(&raw);
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "pluginId": bundle.manifest().plugin_id,
+                            "version": bundle.manifest().version,
+                            "sha256Hex": digest,
+                            "bytes": raw.len(),
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                "sign-repo" => {
+                    let input = args.get(2).ok_or_else(|| {
+                        "Usage: msync plugin sign-repo <unsigned-index.json> [--seed-hex <64-hex>] --out <index.json>"
+                            .to_string()
+                    })?;
+                    let out_path = flag_value(args, "--out")
+                        .ok_or_else(|| "Missing --out <index.json>".to_string())?;
+                    let seed_hex = flag_value(args, "--seed-hex")
+                        .or_else(|| env::var("MSYNC_REPO_SEED_HEX").ok())
+                        .ok_or_else(|| {
+                            "Provide --seed-hex <64-hex> or set MSYNC_REPO_SEED_HEX".to_string()
+                        })?;
+                    let seed_vec = hex::decode(seed_hex.trim())
+                        .map_err(|e| format!("Invalid seed hex: {e}"))?;
+                    let seed: [u8; 32] = seed_vec
+                        .try_into()
+                        .map_err(|_| "Private seed must be exactly 32 bytes (64 hex chars)".to_string())?;
+                    let raw = fs::read_to_string(input)
+                        .map_err(|e| format!("Failed reading {input}: {e}"))?;
+                    let index: PluginRepoIndex = serde_json::from_str(&raw)
+                        .map_err(|e| format!("Invalid PluginRepoIndex JSON: {e}"))?;
+                    let signed = sign_repo_index(&index, &seed).map_err(|e| e.to_string())?;
+                    let pretty =
+                        serde_json::to_string_pretty(&signed).map_err(|e| e.to_string())?;
+                    fs::write(&out_path, &pretty)
+                        .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+                    println!(
+                        "Signed repo '{}' ({} plugin(s)) -> {out_path}",
+                        index.repo_id,
+                        index.plugins.len()
+                    );
+                    Ok(())
+                }
+                "verify-repo" => {
+                    let input = args.get(2).ok_or_else(|| {
+                        "Usage: msync plugin verify-repo <index.json> --allowed-host <host> [--key-hex <64-hex>] [--allow-nsfw]"
+                            .to_string()
+                    })?;
+                    let allowed_host = flag_value(args, "--allowed-host")
+                        .ok_or_else(|| "Missing --allowed-host <host>".to_string())?;
+                    let key_hex = flag_value(args, "--key-hex");
+                    let allow_nsfw = args.iter().any(|a| a == "--allow-nsfw");
+                    let raw = fs::read_to_string(input)
+                        .map_err(|e| format!("Failed reading {input}: {e}"))?;
+                    let signed: SignedPluginRepoIndex = serde_json::from_str(&raw)
+                        .map_err(|e| format!("Invalid SignedPluginRepoIndex JSON: {e}"))?;
+                    let policy = if allow_nsfw {
+                        NsfwPolicy::Allow
+                    } else {
+                        NsfwPolicy::Block
+                    };
+                    let verified = verify_signed_repo_index(
+                        &signed,
+                        key_hex.as_deref(),
+                        &[allowed_host],
+                        policy,
+                    )
+                    .map_err(|e| e.to_string())?;
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&verified).map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
+                _ => Err(
+                    "Unknown plugin subcommand (expected 'keygen', 'hash', 'sign-repo', or 'verify-repo')"
+                        .into(),
+                ),
+            }
+        }
         "chapter" => {
             let raw = args
                 .get(1)
@@ -452,6 +573,86 @@ mod tests {
             .as_deref()
             .unwrap_or("")
             .contains("<Series>Solo Leveling</Series>"));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn plugin_sign_and_verify_repo_round_trip() {
+        let tmp = env::temp_dir().join(format!("msync_cli_plugin_{}", now_ms()));
+        fs::create_dir_all(&tmp).unwrap();
+        let seed = [9u8; 32];
+        let seed_hex = hex::encode(seed);
+        let pub_hex = hex::encode(SigningKey::from_bytes(&seed).verifying_key().as_bytes());
+
+        let bundle_path = tmp.join("demo.msync-src.json");
+        let bundle_json = serde_json::json!({
+            "kind": "declarative_json",
+            "manifest": {
+                "pluginId": "demo-json",
+                "name": "Demo JSON",
+                "lang": "en",
+                "version": "1.0.0",
+                "abiVersion": 1,
+                "isNsfw": false,
+                "allowedHosts": ["api.example.org"],
+                "maxRequestsPerMinute": 30
+            },
+            "searchUrlTemplate": "https://api.example.org/search?q={query}&p={page}",
+            "chaptersUrlTemplate": "https://api.example.org/m/{mangaId}/chapters",
+            "pagesUrlTemplate": "https://api.example.org/c/{chapterId}/pages"
+        });
+        let bundle_bytes = serde_json::to_vec(&bundle_json).unwrap();
+        fs::write(&bundle_path, &bundle_bytes).unwrap();
+        run(&[
+            "plugin".into(),
+            "hash".into(),
+            bundle_path.display().to_string(),
+        ])
+        .unwrap();
+
+        let unsigned_path = tmp.join("unsigned.json");
+        let signed_path = tmp.join("index.json");
+        let unsigned = serde_json::json!({
+            "schemaVersion": 1,
+            "repoId": "test-repo",
+            "name": "Test Repo",
+            "signingKeyHex": pub_hex,
+            "updatedAtMs": 1_700_000_000_000i64,
+            "plugins": [{
+                "manifest": bundle_json["manifest"],
+                "kind": "declarative_json",
+                "pluginUrl": "https://repo.example.org/demo.msync-src.json",
+                "sha256Hex": sha256_hex(&bundle_bytes)
+            }]
+        });
+        fs::write(
+            &unsigned_path,
+            serde_json::to_vec_pretty(&unsigned).unwrap(),
+        )
+        .unwrap();
+
+        run(&[
+            "plugin".into(),
+            "sign-repo".into(),
+            unsigned_path.display().to_string(),
+            "--seed-hex".into(),
+            seed_hex,
+            "--out".into(),
+            signed_path.display().to_string(),
+        ])
+        .unwrap();
+
+        run(&[
+            "plugin".into(),
+            "verify-repo".into(),
+            signed_path.display().to_string(),
+            "--allowed-host".into(),
+            "repo.example.org".into(),
+            "--key-hex".into(),
+            pub_hex,
+        ])
+        .unwrap();
 
         let _ = fs::remove_dir_all(&tmp);
     }

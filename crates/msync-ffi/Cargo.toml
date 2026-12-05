@@ -16,6 +16,10 @@ msync-engine = { path = "../msync-engine" }
 msync-migrate = { path = "../msync-migrate" }
 msync-profile = { path = "../msync-profile" }
 msync-protocol = { path = "../msync-protocol" }
+msync-sources = { path = "../msync-sources" }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+
+[dev-dependencies]
+ed25519-dalek.workspace = true
