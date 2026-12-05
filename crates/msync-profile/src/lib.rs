@@ -269,12 +269,24 @@ const MSE2_SALT_LEN: usize = 16;
 const MSE2_NONCE_LEN: usize = 12;
 const MSE2_PBKDF2_ITERS: u32 = 120_000;
 
+fn wipe_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        // SAFETY: `b` is a valid, aligned mutable reference to stack-owned key bytes.
+        unsafe { std::ptr::write_volatile(b, 0) };
+    }
+    std::sync::atomic::compiler_fence(std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Encrypts a sync payload using cross-platform `MSE2` envelope (`PBKDF2-HMAC-SHA256` 120k +
 /// `AES-256-GCM`), 100% wire-compatible with Android `mihon-sync` (`javax.crypto`).
 /// Layout: `b"MSE2" || salt(16) || nonce(12) || ciphertext+gcmTag(16)`.
 pub fn encrypt_sync_payload_mse2(secret: &str, plaintext: &[u8]) -> Result<Vec<u8>, ProfileError> {
     use aes_gcm::aead::{Aead as GcmAead, KeyInit as GcmKeyInit};
     use aes_gcm::{Aes256Gcm, Nonce};
+
+    if secret.is_empty() {
+        return Err(ProfileError::EncryptFailed);
+    }
 
     let mut salt = [0u8; MSE2_SALT_LEN];
     let mut nonce_bytes = [0u8; MSE2_NONCE_LEN];
@@ -285,6 +297,8 @@ pub fn encrypt_sync_payload_mse2(secret: &str, plaintext: &[u8]) -> Result<Vec<u
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(secret.as_bytes(), &salt, MSE2_PBKDF2_ITERS, &mut key);
 
     let cipher = Aes256Gcm::new((&key).into());
+    wipe_bytes(&mut key);
+
     let ciphertext = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), plaintext)
         .map_err(|_| ProfileError::EncryptFailed)?;
@@ -303,6 +317,10 @@ pub fn decrypt_sync_payload_mse2(secret: &str, envelope: &[u8]) -> Result<Vec<u8
     use aes_gcm::aead::{Aead as GcmAead, KeyInit as GcmKeyInit};
     use aes_gcm::{Aes256Gcm, Nonce};
 
+    if secret.is_empty() {
+        return Err(ProfileError::DecryptFailed);
+    }
+
     let header_len = MSE2_MAGIC.len() + MSE2_SALT_LEN + MSE2_NONCE_LEN;
     if envelope.len() < header_len + 16 || &envelope[..MSE2_MAGIC.len()] != MSE2_MAGIC {
         return Err(ProfileError::DecryptFailed);
@@ -316,6 +334,8 @@ pub fn decrypt_sync_payload_mse2(secret: &str, envelope: &[u8]) -> Result<Vec<u8
     pbkdf2::pbkdf2_hmac::<sha2::Sha256>(secret.as_bytes(), salt, MSE2_PBKDF2_ITERS, &mut key);
 
     let cipher = Aes256Gcm::new((&key).into());
+    wipe_bytes(&mut key);
+
     cipher
         .decrypt(nonce, ciphertext)
         .map_err(|_| ProfileError::DecryptFailed)

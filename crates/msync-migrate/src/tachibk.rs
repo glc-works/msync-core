@@ -168,12 +168,26 @@ pub struct BackupExtensionStore {
     pub signing_key: String,
 }
 
+const MAX_TACHIBK_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+
 pub fn decode_tachibk(bytes: &[u8]) -> Result<Backup, TachibkMigrationError> {
     let payload = if bytes.len() >= 2 && bytes[0] == 0x1f && bytes[1] == 0x8b {
-        let mut decoder = GzDecoder::new(bytes);
+        let decoder = GzDecoder::new(bytes);
+        let mut limited = decoder.take((MAX_TACHIBK_DECOMPRESSED_BYTES + 1) as u64);
         let mut raw = Vec::new();
-        decoder.read_to_end(&mut raw)?;
+        limited.read_to_end(&mut raw)?;
+        if raw.len() > MAX_TACHIBK_DECOMPRESSED_BYTES {
+            return Err(TachibkMigrationError::Io(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                "decompressed .tachibk exceeds 128 MiB safety limit",
+            )));
+        }
         raw
+    } else if bytes.len() > MAX_TACHIBK_DECOMPRESSED_BYTES {
+        return Err(TachibkMigrationError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            ".tachibk payload exceeds 128 MiB safety limit",
+        )));
     } else {
         bytes.to_vec()
     };

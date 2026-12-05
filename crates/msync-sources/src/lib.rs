@@ -122,9 +122,23 @@ pub trait SandboxedHttpClient: Send + Sync {
     fn execute(&self, req: &HttpRequestSpec) -> Result<HttpResponseData, SourceError>;
 }
 
+fn is_private_ipv4(v4: std::net::Ipv4Addr) -> bool {
+    v4.is_loopback()
+        || v4.is_private()
+        || v4.is_link_local()
+        || v4.is_unspecified()
+        || v4.is_broadcast()
+        || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
+}
+
 /// Validates an outbound plugin URL against HTTPS-only, SSRF/private-IP, and host allowlist rules.
 pub fn validate_sandboxed_url(url: &str, allowed_hosts: &[String]) -> Result<String, SourceError> {
     let trimmed = url.trim();
+    if trimmed.chars().any(|c| c.is_control()) || trimmed.contains('\\') {
+        return Err(SourceError::HostNotAllowed {
+            host: trimmed.to_string(),
+        });
+    }
     let Some(rest) = trimmed.strip_prefix("https://") else {
         return Err(SourceError::InsecureScheme(trimmed.to_string()));
     };
@@ -137,7 +151,12 @@ pub fn validate_sandboxed_url(url: &str, allowed_hosts: &[String]) -> Result<Str
 
     // Extract host (handling bracketed IPv6 or host:port)
     let host_raw = if let Some(after_bracket) = authority.strip_prefix('[') {
-        after_bracket.split(']').next().unwrap_or("")
+        let Some(end) = after_bracket.find(']') else {
+            return Err(SourceError::HostNotAllowed {
+                host: authority.to_string(),
+            });
+        };
+        &after_bracket[..end]
     } else {
         authority.split(':').next().unwrap_or("")
     };
@@ -146,24 +165,23 @@ pub fn validate_sandboxed_url(url: &str, allowed_hosts: &[String]) -> Result<Str
         return Err(SourceError::HostNotAllowed { host });
     }
 
-    if host == "localhost" || host.ends_with(".localhost") || host.ends_with(".local") {
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+    {
         return Err(SourceError::PrivateIpBlocked(host));
     }
     if let Ok(ip) = host.parse::<IpAddr>() {
         let is_private = match ip {
-            IpAddr::V4(v4) => {
-                v4.is_loopback()
-                    || v4.is_private()
-                    || v4.is_link_local()
-                    || v4.is_unspecified()
-                    || v4.is_broadcast()
-                    || (v4.octets()[0] == 100 && (v4.octets()[1] & 0b1100_0000) == 64)
-            }
+            IpAddr::V4(v4) => is_private_ipv4(v4),
             IpAddr::V6(v6) => {
                 v6.is_loopback()
                     || v6.is_unspecified()
                     || (v6.segments()[0] & 0xfe00) == 0xfc00
                     || (v6.segments()[0] & 0xffc0) == 0xfe80
+                    || v6.to_ipv4_mapped().is_some_and(is_private_ipv4)
+                    || v6.to_ipv4().is_some_and(is_private_ipv4)
             }
         };
         if is_private {
@@ -597,6 +615,22 @@ mod tests {
         ));
         assert!(matches!(
             validate_sandboxed_url("https://example-manga.org@evil.org/x", &allowed),
+            Err(SourceError::HostNotAllowed { .. })
+        ));
+        assert!(matches!(
+            validate_sandboxed_url("https://[::ffff:127.0.0.1]/admin", &allowed),
+            Err(SourceError::PrivateIpBlocked(_))
+        ));
+        assert!(matches!(
+            validate_sandboxed_url("https://[::ffff:169.254.169.254]/meta-data", &allowed),
+            Err(SourceError::PrivateIpBlocked(_))
+        ));
+        assert!(matches!(
+            validate_sandboxed_url("https://metadata.google.internal/computeMetadata", &allowed),
+            Err(SourceError::PrivateIpBlocked(_))
+        ));
+        assert!(matches!(
+            validate_sandboxed_url("https://example-manga.org\\@127.0.0.1/", &allowed),
             Err(SourceError::HostNotAllowed { .. })
         ));
     }

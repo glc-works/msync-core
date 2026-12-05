@@ -8,6 +8,40 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 const IMAGE_EXTENSIONS: &[&str] = &["jpg", "jpeg", "png", "webp", "avif", "gif", "jxl", "bmp"];
+const MAX_META_ENTRY_BYTES: usize = 2 * 1024 * 1024; // 2 MiB for msync.json / ComicInfo.xml
+const MAX_PAGE_ENTRY_BYTES: usize = 64 * 1024 * 1024; // 64 MiB per page image
+
+fn is_safe_zip_entry_name(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with('\\')
+        || name.contains('\\')
+        || name.contains('\0')
+    {
+        return false;
+    }
+    !Path::new(name).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir
+                | std::path::Component::RootDir
+                | std::path::Component::Prefix(_)
+        )
+    })
+}
+
+fn read_bounded<R: Read>(reader: R, max_bytes: usize) -> Result<Vec<u8>, std::io::Error> {
+    let mut limited = reader.take((max_bytes + 1) as u64);
+    let mut buf = Vec::new();
+    limited.read_to_end(&mut buf)?;
+    if buf.len() > max_bytes {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            format!("archive entry exceeds safety limit ({max_bytes} bytes)"),
+        ));
+    }
+    Ok(buf)
+}
 
 #[derive(Debug, Error)]
 pub enum ArchiveError {
@@ -21,6 +55,8 @@ pub enum ArchiveError {
     EmptyChapter(String),
     #[error("CBZ verification failed: expected {expected} image entries, found {actual}")]
     VerificationMismatch { expected: usize, actual: usize },
+    #[error("Unsafe ZIP/CBZ entry path rejected: {0}")]
+    UnsafeEntryPath(String),
 }
 
 /// Optional MSync metadata embedded as `msync.json` inside newly created `.cbz` archives
@@ -62,18 +98,25 @@ pub enum OfflineChapterArchive {
 
 impl OfflineChapterArchive {
     pub fn open(path: &Path) -> Result<Self, ArchiveError> {
-        if path.is_dir() {
+        let root_meta = fs::symlink_metadata(path)?;
+        if root_meta.file_type().is_symlink() {
+            return Err(ArchiveError::UnsafeEntryPath(path.display().to_string()));
+        }
+        if root_meta.is_dir() {
             let mut pages = Vec::new();
             let mut meta = None;
             for entry in fs::read_dir(path)? {
                 let entry = entry?;
-                let p = entry.path();
-                if !p.is_file() {
+                let ft = entry.file_type()?;
+                if ft.is_symlink() || !ft.is_file() {
                     continue;
                 }
+                let p = entry.path();
                 if p.file_name().and_then(|n| n.to_str()) == Some("msync.json") {
-                    if let Ok(raw) = fs::read(&p) {
-                        meta = serde_json::from_slice(&raw).ok();
+                    if let Ok(file) = File::open(&p) {
+                        if let Ok(raw) = read_bounded(file, MAX_META_ENTRY_BYTES) {
+                            meta = serde_json::from_slice(&raw).ok();
+                        }
                     }
                     continue;
                 }
@@ -100,14 +143,16 @@ impl OfflineChapterArchive {
             let mut page_entries = Vec::new();
             let mut meta = None;
             for i in 0..archive.len() {
-                let mut entry = archive.by_index(i)?;
+                let entry = archive.by_index(i)?;
                 if entry.is_dir() {
                     continue;
                 }
                 let name = entry.name().to_string();
+                if !is_safe_zip_entry_name(&name) {
+                    return Err(ArchiveError::UnsafeEntryPath(name));
+                }
                 if name.eq_ignore_ascii_case("msync.json") {
-                    let mut buf = Vec::new();
-                    if entry.read_to_end(&mut buf).is_ok() {
+                    if let Ok(buf) = read_bounded(entry, MAX_META_ENTRY_BYTES) {
                         meta = serde_json::from_slice(&buf).ok();
                     }
                     continue;
@@ -147,7 +192,8 @@ impl OfflineChapterArchive {
                 let path = pages.get(index).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "page index out of bounds")
                 })?;
-                Ok(fs::read(path)?)
+                let file = File::open(path)?;
+                Ok(read_bounded(file, MAX_PAGE_ENTRY_BYTES)?)
             }
             Self::Cbz {
                 path, page_entries, ..
@@ -155,12 +201,13 @@ impl OfflineChapterArchive {
                 let name = page_entries.get(index).ok_or_else(|| {
                     std::io::Error::new(std::io::ErrorKind::NotFound, "page index out of bounds")
                 })?;
+                if !is_safe_zip_entry_name(name) {
+                    return Err(ArchiveError::UnsafeEntryPath(name.clone()));
+                }
                 let file = File::open(path)?;
                 let mut archive = ZipArchive::new(file)?;
-                let mut entry = archive.by_name(name)?;
-                let mut buf = Vec::with_capacity(entry.size() as usize);
-                entry.read_to_end(&mut buf)?;
-                Ok(buf)
+                let entry = archive.by_name(name)?;
+                Ok(read_bounded(entry, MAX_PAGE_ENTRY_BYTES)?)
             }
         }
     }
@@ -283,26 +330,29 @@ pub fn inspect_cbz_bytes(bytes: &[u8]) -> Result<CbzInspection, ArchiveError> {
     let mut comic_info_xml = None;
 
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         if entry.is_dir() {
             continue;
         }
         let name = entry.name().to_string();
+        if !is_safe_zip_entry_name(&name) {
+            return Err(ArchiveError::UnsafeEntryPath(name));
+        }
         let file_name = Path::new(&name)
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or(&name);
         if file_name.eq_ignore_ascii_case("msync.json") {
-            let mut buf = Vec::new();
-            if entry.read_to_end(&mut buf).is_ok() {
+            if let Ok(buf) = read_bounded(entry, MAX_META_ENTRY_BYTES) {
                 meta = serde_json::from_slice(&buf).ok();
             }
             continue;
         }
         if file_name.eq_ignore_ascii_case("comicinfo.xml") {
-            let mut text = String::new();
-            if entry.read_to_string(&mut text).is_ok() {
-                comic_info_xml = Some(text);
+            if let Ok(buf) = read_bounded(entry, MAX_META_ENTRY_BYTES) {
+                if let Ok(text) = String::from_utf8(buf) {
+                    comic_info_xml = Some(text);
+                }
             }
             continue;
         }
@@ -325,12 +375,13 @@ pub fn inspect_cbz_bytes(bytes: &[u8]) -> Result<CbzInspection, ArchiveError> {
 
 /// Read a specific entry's raw bytes from an in-memory `.cbz` archive.
 pub fn read_cbz_entry_bytes(bytes: &[u8], entry_name: &str) -> Result<Vec<u8>, ArchiveError> {
+    if !is_safe_zip_entry_name(entry_name) {
+        return Err(ArchiveError::UnsafeEntryPath(entry_name.to_string()));
+    }
     let cursor = std::io::Cursor::new(bytes);
     let mut archive = ZipArchive::new(cursor)?;
-    let mut entry = archive.by_name(entry_name)?;
-    let mut buf = Vec::with_capacity(entry.size() as usize);
-    entry.read_to_end(&mut buf)?;
-    Ok(buf)
+    let entry = archive.by_name(entry_name)?;
+    Ok(read_bounded(entry, MAX_PAGE_ENTRY_BYTES)?)
 }
 
 /// Packs in-memory loose chapter image pages into a standard `.cbz` archive containing
@@ -552,5 +603,25 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn rejects_zip_slip_traversal_entries() {
+        let mut raw = Vec::new();
+        {
+            let mut writer = ZipWriter::new(std::io::Cursor::new(&mut raw));
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Stored);
+            writer.start_file("../escape.jpg", opts).unwrap();
+            writer.write_all(b"evil").unwrap();
+            writer.finish().unwrap();
+        }
+        assert!(matches!(
+            inspect_cbz_bytes(&raw),
+            Err(ArchiveError::UnsafeEntryPath(_))
+        ));
+        assert!(matches!(
+            read_cbz_entry_bytes(&raw, "../escape.jpg"),
+            Err(ArchiveError::UnsafeEntryPath(_))
+        ));
     }
 }

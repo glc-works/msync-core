@@ -266,10 +266,19 @@ pub fn encode_ops_gzip(ops: &[SyncOperation]) -> Result<Vec<u8>, ProtocolError> 
     Ok(encoder.finish()?)
 }
 
+const MAX_SYNC_OPS_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
+
 pub fn decode_ops_gzip(bytes: &[u8]) -> Result<Vec<SyncOperation>, ProtocolError> {
-    let mut decoder = GzDecoder::new(bytes);
+    let decoder = GzDecoder::new(bytes);
+    let mut limited = decoder.take((MAX_SYNC_OPS_DECOMPRESSED_BYTES + 1) as u64);
     let mut out = Vec::new();
-    decoder.read_to_end(&mut out)?;
+    limited.read_to_end(&mut out)?;
+    if out.len() > MAX_SYNC_OPS_DECOMPRESSED_BYTES {
+        return Err(ProtocolError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "decompressed sync ops exceed 64 MiB safety limit",
+        )));
+    }
     Ok(serde_json::from_slice(&out)?)
 }
 
