@@ -143,6 +143,80 @@ pub fn parse_source_plugin_response(request_json: String) -> String {
     msync_ffi::parse_source_plugin_response_json(&request_json)
 }
 
+#[uniffi::export(callback_interface)]
+pub trait AidokuHttpBridge: Send + Sync {
+    /// Executes an outbound HTTPS request serialized as JSON `AidokuHttpRequest` and returns
+    /// JSON `{"ok":true,"data":{status,finalUrl,headers,bodyBase64}}` or `{"ok":false,"error":"..."}`.
+    fn execute(&self, request_json: String) -> String;
+}
+
+#[derive(serde::Deserialize)]
+struct BridgeHttpEnvelope {
+    ok: bool,
+    data: Option<msync_sources::AidokuHttpResponse>,
+    error: Option<String>,
+}
+
+struct UniffiAidokuHttp(Box<dyn AidokuHttpBridge>);
+
+impl msync_sources::AidokuHttpClient for UniffiAidokuHttp {
+    fn execute(
+        &self,
+        req: &msync_sources::AidokuHttpRequest,
+    ) -> Result<msync_sources::AidokuHttpResponse, String> {
+        let req_json = serde_json::to_string(req).map_err(|e| e.to_string())?;
+        let raw = self.0.execute(req_json);
+        let env: BridgeHttpEnvelope =
+            serde_json::from_str(&raw).map_err(|e| format!("Invalid HTTP bridge response: {e}"))?;
+        if env.ok {
+            env.data
+                .ok_or_else(|| "Missing data in HTTP bridge response".to_string())
+        } else {
+            Err(env.error.unwrap_or_else(|| "HTTP bridge error".to_string()))
+        }
+    }
+}
+
+#[uniffi::export]
+pub fn parse_aidoku_repo_index(index_json: String, index_url: String, allow_nsfw: bool) -> String {
+    msync_ffi::parse_aidoku_repo_index_json(&index_json, &index_url, allow_nsfw)
+}
+
+#[uniffi::export]
+pub fn inspect_aidoku_aix_base64(aix_base64: String) -> String {
+    msync_ffi::inspect_aidoku_aix_base64_json(&aix_base64)
+}
+
+#[uniffi::export]
+pub fn aidoku_search(
+    aix_base64: String,
+    request_json: String,
+    http: Box<dyn AidokuHttpBridge>,
+) -> String {
+    let adapter = UniffiAidokuHttp(http);
+    msync_ffi::aidoku_search_json(&aix_base64, &request_json, &adapter)
+}
+
+#[uniffi::export]
+pub fn aidoku_manga_update(
+    aix_base64: String,
+    request_json: String,
+    http: Box<dyn AidokuHttpBridge>,
+) -> String {
+    let adapter = UniffiAidokuHttp(http);
+    msync_ffi::aidoku_manga_update_json(&aix_base64, &request_json, &adapter)
+}
+
+#[uniffi::export]
+pub fn aidoku_page_list(
+    aix_base64: String,
+    request_json: String,
+    http: Box<dyn AidokuHttpBridge>,
+) -> String {
+    let adapter = UniffiAidokuHttp(http);
+    msync_ffi::aidoku_page_list_json(&aix_base64, &request_json, &adapter)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

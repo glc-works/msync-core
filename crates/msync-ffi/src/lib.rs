@@ -624,6 +624,128 @@ pub fn parse_source_plugin_response_json(request_json: &str) -> String {
     })())
 }
 
+// --- Aidoku .aix WebAssembly source runtime ---
+
+pub fn parse_aidoku_repo_index_json(index_json: &str, index_url: &str, allow_nsfw: bool) -> String {
+    to_envelope_json((|| {
+        let summary = msync_sources::parse_aidoku_source_list(index_json, index_url, allow_nsfw)?;
+        Ok(summary)
+    })())
+}
+
+pub fn inspect_aidoku_aix_base64_json(aix_base64: &str) -> String {
+    to_envelope_json((|| {
+        let bytes = BASE64.decode(aix_base64.trim())?;
+        let info = msync_sources::inspect_aidoku_aix(&bytes)?;
+        Ok(info)
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AidokuSearchRequestInput {
+    query: Option<String>,
+    #[serde(default = "default_page_one")]
+    page: u32,
+    listing_id: Option<String>,
+    #[serde(default)]
+    allow_nsfw: bool,
+    defaults: Option<std::collections::HashMap<String, serde_json::Value>>,
+}
+
+fn default_page_one() -> u32 {
+    1
+}
+
+pub fn aidoku_search_json(
+    aix_base64: &str,
+    request_json: &str,
+    http: &dyn msync_sources::AidokuHttpClient,
+) -> String {
+    to_envelope_json((|| {
+        let bytes = BASE64.decode(aix_base64.trim())?;
+        let req: AidokuSearchRequestInput = serde_json::from_str(request_json)?;
+        let page = msync_sources::aidoku_search(
+            &bytes,
+            req.query.as_deref(),
+            req.page,
+            req.listing_id.as_deref(),
+            req.allow_nsfw,
+            req.defaults.as_ref(),
+            http,
+        )?;
+        Ok(page)
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AidokuMangaUpdateRequestInput {
+    manga_key: String,
+    #[serde(default = "default_true")]
+    needs_details: bool,
+    #[serde(default = "default_true")]
+    needs_chapters: bool,
+    #[serde(default)]
+    allow_nsfw: bool,
+    defaults: Option<std::collections::HashMap<String, serde_json::Value>>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn aidoku_manga_update_json(
+    aix_base64: &str,
+    request_json: &str,
+    http: &dyn msync_sources::AidokuHttpClient,
+) -> String {
+    to_envelope_json((|| {
+        let bytes = BASE64.decode(aix_base64.trim())?;
+        let req: AidokuMangaUpdateRequestInput = serde_json::from_str(request_json)?;
+        let update = msync_sources::aidoku_manga_update(
+            &bytes,
+            &req.manga_key,
+            req.needs_details,
+            req.needs_chapters,
+            req.allow_nsfw,
+            req.defaults.as_ref(),
+            http,
+        )?;
+        Ok(update)
+    })())
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AidokuPageListRequestInput {
+    manga_key: String,
+    chapter_key: String,
+    #[serde(default)]
+    allow_nsfw: bool,
+    defaults: Option<std::collections::HashMap<String, serde_json::Value>>,
+}
+
+pub fn aidoku_page_list_json(
+    aix_base64: &str,
+    request_json: &str,
+    http: &dyn msync_sources::AidokuHttpClient,
+) -> String {
+    to_envelope_json((|| {
+        let bytes = BASE64.decode(aix_base64.trim())?;
+        let req: AidokuPageListRequestInput = serde_json::from_str(request_json)?;
+        let pages = msync_sources::aidoku_page_list(
+            &bytes,
+            &req.manga_key,
+            &req.chapter_key,
+            req.allow_nsfw,
+            req.defaults.as_ref(),
+            http,
+        )?;
+        Ok(pages)
+    })())
+}
+
 // --- C ABI exports for HarmonyOS NEXT (NAPI C++), iOS Swift, Android JNA/JNI, & Desktop ---
 
 fn cstr_to_str<'a>(ptr: *const c_char) -> Option<&'a str> {

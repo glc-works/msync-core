@@ -14,7 +14,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/glc-works/msync-core"
@@ -24,11 +24,14 @@ aes-gcm = "0.10"
 argon2 = "0.5"
 base64 = "0.22"
 chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["alloc"] }
 ed25519-dalek = { version = "2.1", default-features = false, features = ["fast"] }
+ego-tree = "0.10"
 flate2 = "1.1"
 hex = "0.4"
 hmac = "0.12"
 pbkdf2 = { version = "0.12", default-features = false, features = ["hmac"] }
+postcard = { version = "1.1", features = ["alloc"] }
 prost = "0.13"
 rand = "0.8"
 regex = "1.11"
@@ -39,6 +42,7 @@ sha2 = "0.10"
 thiserror = "2.0"
 ulid = "1.2"
 unicode-normalization = "0.1"
+url = "2.5"
 wasm-bindgen = "0.2"
 wasmi = { version = "2.0", default-features = false, features = ["std", "validate", "auto-dispatch"] }
 wat = "1.264"

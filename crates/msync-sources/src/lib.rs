@@ -7,10 +7,17 @@
 //! - Per-plugin sliding-window rate limiting
 //! - Zero anti-bot/CAPTCHA bypass (interactive challenges return `ChallengeRequired` for host WebView)
 
+pub mod aidoku;
 pub mod html;
 pub mod repo;
 pub mod wasm_plugin;
 
+pub use aidoku::{
+    aidoku_manga_update, aidoku_page_list, aidoku_search, inspect_aidoku_aix,
+    parse_aidoku_source_list, AidokuAixInfo, AidokuContentRating, AidokuHttpClient,
+    AidokuHttpRequest, AidokuHttpResponse, AidokuMangaDetails, AidokuMangaUpdate,
+    AidokuPageResult, AidokuRepoEntry, AidokuRepoSummary,
+};
 pub use html::{
     resolve_relative_url, DeclarativeHtmlPluginConfig, DeclarativeHtmlSourcePlugin,
     HtmlChapterSelectors, HtmlPageSelectors, HtmlSearchSelectors,
