@@ -14,7 +14,7 @@ members = [
 resolver = "2"
 
 [workspace.package]
-version = "0.1.0"
+version = "0.3.0"
 edition = "2021"
 license = "Apache-2.0"
 repository = "https://github.com/glc-works/msync-core"
@@ -40,4 +40,6 @@ thiserror = "2.0"
 ulid = "1.2"
 unicode-normalization = "0.1"
 wasm-bindgen = "0.2"
+wasmi = { version = "2.0", default-features = false, features = ["std", "validate", "auto-dispatch"] }
+wat = "1.264"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }

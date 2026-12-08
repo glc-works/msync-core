@@ -7,6 +7,8 @@
 //! - `msync e2e decrypt <in.mse2> --passphrase <secret> --out <out>` — decrypt MSE2 file.
 //! - `msync tag <raw-tag>` / `msync chapter <name>` — normalize EN/ID/romaji tags & chapter numbers.
 
+use base64::engine::general_purpose::STANDARD as BASE64;
+use base64::Engine as _;
 use ed25519_dalek::SigningKey;
 use flate2::write::GzEncoder;
 use flate2::Compression;
@@ -21,7 +23,8 @@ use msync_migrate::{
 use msync_profile::{decrypt_sync_payload_mse2, encrypt_sync_payload_mse2, NsfwPolicy};
 use msync_sources::{
     sha256_hex, sign_repo_index, verify_signed_repo_index, PluginBundle, PluginRepoIndex,
-    SignedPluginRepoIndex,
+    SignedPluginRepoIndex, SourcePluginManifest, WasmSandboxPluginConfig, DEFAULT_WASM_MAX_FUEL,
+    DEFAULT_WASM_MAX_MEMORY_PAGES,
 };
 use rand::RngCore;
 use std::env;
@@ -501,8 +504,50 @@ fn run(args: &[String]) -> Result<(), String> {
                     );
                     Ok(())
                 }
+                "pack-wasm" => {
+                    let manifest_path = args.get(2).ok_or_else(|| {
+                        "Usage: msync plugin pack-wasm <manifest.json> <module.wasm> --out <plugin.msync-src.json>"
+                            .to_string()
+                    })?;
+                    let wasm_path = args.get(3).ok_or_else(|| {
+                        "Usage: msync plugin pack-wasm <manifest.json> <module.wasm> --out <plugin.msync-src.json>"
+                            .to_string()
+                    })?;
+                    let out_path = flag_value(args, "--out")
+                        .ok_or_else(|| "Missing --out <plugin.msync-src.json>".to_string())?;
+                    let manifest_raw = fs::read_to_string(manifest_path)
+                        .map_err(|e| format!("Failed reading {manifest_path}: {e}"))?;
+                    let manifest: SourcePluginManifest = serde_json::from_str(&manifest_raw)
+                        .map_err(|e| format!("Invalid manifest JSON: {e}"))?;
+                    let wasm_bytes = fs::read(wasm_path)
+                        .map_err(|e| format!("Failed reading {wasm_path}: {e}"))?;
+                    let bundle = PluginBundle::WasmSandbox(Box::new(WasmSandboxPluginConfig {
+                        manifest,
+                        wasm_base64: BASE64.encode(&wasm_bytes),
+                        max_fuel: DEFAULT_WASM_MAX_FUEL,
+                        max_memory_pages: DEFAULT_WASM_MAX_MEMORY_PAGES,
+                    }));
+                    bundle.validate().map_err(|e| e.to_string())?;
+                    let pretty =
+                        serde_json::to_string_pretty(&bundle).map_err(|e| e.to_string())?;
+                    fs::write(&out_path, &pretty)
+                        .map_err(|e| format!("Failed writing {out_path}: {e}"))?;
+                    let digest = sha256_hex(pretty.as_bytes());
+                    println!(
+                        "{}",
+                        serde_json::to_string_pretty(&serde_json::json!({
+                            "pluginId": bundle.manifest().plugin_id,
+                            "kind": "wasm_sandbox",
+                            "out": out_path,
+                            "wasmBytes": wasm_bytes.len(),
+                            "sha256Hex": digest,
+                        }))
+                        .map_err(|e| e.to_string())?
+                    );
+                    Ok(())
+                }
                 _ => Err(
-                    "Unknown plugin subcommand (expected 'keygen', 'hash', 'sign-repo', or 'verify-repo')"
+                    "Unknown plugin subcommand (expected 'keygen', 'hash', 'pack-wasm', 'sign-repo', or 'verify-repo')"
                         .into(),
                 ),
             }

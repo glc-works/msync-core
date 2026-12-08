@@ -18,6 +18,7 @@ pub const REPO_SCHEMA_VERSION: u32 = 1;
 pub enum SourcePluginKind {
     DeclarativeJson,
     DeclarativeHtml,
+    WasmSandbox,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

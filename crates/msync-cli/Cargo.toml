@@ -10,6 +10,7 @@ name = "msync"
 path = "src/main.rs"
 
 [dependencies]
+base64.workspace = true
 ed25519-dalek.workspace = true
 flate2.workspace = true
 hex.workspace = true

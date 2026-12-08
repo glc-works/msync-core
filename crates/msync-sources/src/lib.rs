@@ -9,6 +9,7 @@
 
 pub mod html;
 pub mod repo;
+pub mod wasm_plugin;
 
 pub use html::{
     resolve_relative_url, DeclarativeHtmlPluginConfig, DeclarativeHtmlSourcePlugin,
@@ -18,6 +19,10 @@ pub use repo::{
     sha256_hex, sign_repo_index, verify_plugin_bundle_hash, verify_signed_repo_index,
     PluginRepoEntry, PluginRepoIndex, SignedPluginRepoIndex, SourcePluginKind, VerifiedPluginRepo,
     REPO_SCHEMA_VERSION,
+};
+pub use wasm_plugin::{
+    WasmSandboxPluginConfig, WasmSandboxSourcePlugin, DEFAULT_WASM_MAX_FUEL,
+    DEFAULT_WASM_MAX_MEMORY_PAGES, HARD_CAP_WASM_MAX_FUEL, HARD_CAP_WASM_MAX_MEMORY_PAGES,
 };
 
 use msync_canon::TagNormalizer;
@@ -127,6 +132,8 @@ pub struct HttpRequestSpec {
     pub url: String,
     #[serde(default)]
     pub headers: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub body: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -328,6 +335,7 @@ impl DeclarativeJsonSourcePlugin {
             method: "GET".into(),
             url,
             headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+            body: None,
         })
     }
 
@@ -341,6 +349,7 @@ impl DeclarativeJsonSourcePlugin {
             method: "GET".into(),
             url,
             headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+            body: None,
         })
     }
 
@@ -354,6 +363,7 @@ impl DeclarativeJsonSourcePlugin {
             method: "GET".into(),
             url,
             headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+            body: None,
         })
     }
 
@@ -441,6 +451,7 @@ impl ContentSourceProvider for DeclarativeJsonSourcePlugin {
 pub enum PluginBundle {
     DeclarativeJson(DeclarativeJsonPluginConfig),
     DeclarativeHtml(Box<DeclarativeHtmlPluginConfig>),
+    WasmSandbox(Box<WasmSandboxPluginConfig>),
 }
 
 impl PluginBundle {
@@ -448,6 +459,7 @@ impl PluginBundle {
         match self {
             Self::DeclarativeJson(cfg) => &cfg.manifest,
             Self::DeclarativeHtml(cfg) => &cfg.manifest,
+            Self::WasmSandbox(cfg) => &cfg.manifest,
         }
     }
 
@@ -472,6 +484,9 @@ impl PluginBundle {
             Self::DeclarativeHtml(cfg) => {
                 DeclarativeHtmlSourcePlugin::new((**cfg).clone()).validate()?;
             }
+            Self::WasmSandbox(cfg) => {
+                WasmSandboxSourcePlugin::new((**cfg).clone()).validate()?;
+            }
         }
         Ok(())
     }
@@ -481,6 +496,7 @@ impl PluginBundle {
         Ok(match self {
             Self::DeclarativeJson(cfg) => Box::new(DeclarativeJsonSourcePlugin::new(cfg)),
             Self::DeclarativeHtml(cfg) => Box::new(DeclarativeHtmlSourcePlugin::new(*cfg)),
+            Self::WasmSandbox(cfg) => Box::new(WasmSandboxSourcePlugin::new(*cfg)),
         })
     }
 }
@@ -539,11 +555,15 @@ pub fn build_plugin_request(
                 PluginAction::Pages { chapter_id } => p.build_pages_request(chapter_id),
             }
         }
+        PluginBundle::WasmSandbox(cfg) => {
+            WasmSandboxSourcePlugin::new((**cfg).clone()).build_request(action)
+        }
     }
 }
 
 /// Sans-I/O response parser: detects Cloudflare/Turnstile challenges (without bypassing),
-/// parses JSON or HTML CSS selectors, normalizes tags/chapters, and validates extracted URLs.
+/// parses JSON, HTML CSS selectors, or Tier-3 `wasmi` WASM plugins, normalizes tags/chapters,
+/// and validates extracted URLs.
 pub fn parse_plugin_response(
     bundle: &PluginBundle,
     action: &PluginAction,
@@ -587,6 +607,8 @@ pub fn parse_plugin_response(
                 }),
             }
         }
+        PluginBundle::WasmSandbox(cfg) => WasmSandboxSourcePlugin::new((**cfg).clone())
+            .parse_response(action, request_url, response),
     }
 }
 

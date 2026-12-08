@@ -125,6 +125,7 @@ impl DeclarativeHtmlSourcePlugin {
             method: "GET".into(),
             url,
             headers: self.merged_headers(),
+            body: None,
         })
     }
 
@@ -146,6 +147,7 @@ impl DeclarativeHtmlSourcePlugin {
             method: "GET".into(),
             url,
             headers: self.merged_headers(),
+            body: None,
         })
     }
 
@@ -167,6 +169,7 @@ impl DeclarativeHtmlSourcePlugin {
             method: "GET".into(),
             url,
             headers: self.merged_headers(),
+            body: None,
         })
     }
 

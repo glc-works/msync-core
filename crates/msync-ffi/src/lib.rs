@@ -564,6 +564,7 @@ pub fn verify_source_plugin_bundle_json(request_json: &str) -> String {
         let kind = match &bundle {
             PluginBundle::DeclarativeJson(_) => SourcePluginKind::DeclarativeJson,
             PluginBundle::DeclarativeHtml(_) => SourcePluginKind::DeclarativeHtml,
+            PluginBundle::WasmSandbox(_) => SourcePluginKind::WasmSandbox,
         };
         let manifest = bundle.manifest().clone();
         Ok(VerifySourcePluginBundleResponse {
