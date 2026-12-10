@@ -464,10 +464,9 @@ impl DeclarativeJsonSourcePlugin {
         }
         let candidate = if trimmed.starts_with("https://") {
             trimmed.to_string()
-        } else if let Some(ref base) = self.config.base_url {
-            resolve_relative_url(base, trimmed).ok()?
         } else {
-            return None;
+            let base = self.config.base_url.as_deref()?;
+            resolve_relative_url(base, trimmed).ok()?
         };
         validate_sandboxed_url(&candidate, &self.config.manifest.allowed_hosts).ok()?;
         Some(candidate)
@@ -726,7 +725,7 @@ impl ContentSourceProvider for DeclarativeJsonSourcePlugin {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum PluginBundle {
-    DeclarativeJson(DeclarativeJsonPluginConfig),
+    DeclarativeJson(Box<DeclarativeJsonPluginConfig>),
     DeclarativeHtml(Box<DeclarativeHtmlPluginConfig>),
     WasmSandbox(Box<WasmSandboxPluginConfig>),
 }
@@ -753,7 +752,7 @@ impl PluginBundle {
         match self {
             Self::DeclarativeJson(cfg) => {
                 // Validate template origins when placeholders are substituted with dummy slugs.
-                let plugin = DeclarativeJsonSourcePlugin::new(cfg.clone());
+                let plugin = DeclarativeJsonSourcePlugin::new((**cfg).clone());
                 plugin.build_search_request("test", 1)?;
                 plugin.build_chapters_request("test")?;
                 plugin.build_pages_request("test")?;
@@ -771,7 +770,7 @@ impl PluginBundle {
     pub fn into_provider(self) -> Result<Box<dyn ContentSourceProvider>, SourceError> {
         self.validate()?;
         Ok(match self {
-            Self::DeclarativeJson(cfg) => Box::new(DeclarativeJsonSourcePlugin::new(cfg)),
+            Self::DeclarativeJson(cfg) => Box::new(DeclarativeJsonSourcePlugin::new(*cfg)),
             Self::DeclarativeHtml(cfg) => Box::new(DeclarativeHtmlSourcePlugin::new(*cfg)),
             Self::WasmSandbox(cfg) => Box::new(WasmSandboxSourcePlugin::new(*cfg)),
         })
@@ -817,7 +816,7 @@ pub fn build_plugin_request(
     }
     match bundle {
         PluginBundle::DeclarativeJson(cfg) => {
-            let p = DeclarativeJsonSourcePlugin::new(cfg.clone());
+            let p = DeclarativeJsonSourcePlugin::new((**cfg).clone());
             match action {
                 PluginAction::Search { query, page } => p.build_search_request(query, *page),
                 PluginAction::Chapters { manga_id } => p.build_chapters_request(manga_id),
@@ -857,7 +856,7 @@ pub fn parse_plugin_response(
     }
     match bundle {
         PluginBundle::DeclarativeJson(cfg) => {
-            let p = DeclarativeJsonSourcePlugin::new(cfg.clone());
+            let p = DeclarativeJsonSourcePlugin::new((**cfg).clone());
             match action {
                 PluginAction::Search { .. } => Ok(PluginParsedOutput::Search {
                     page: p.parse_search_json(&response.body)?,
