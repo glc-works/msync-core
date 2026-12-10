@@ -48,6 +48,9 @@ pub struct HtmlPageSelectors {
     pub image: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub image_attr: Option<String>,
+    /// Optional embedded-script JSON extractor (e.g. `"ts_reader"` for MangaThemesia / WP-Manga).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub script_json_extractor: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -56,9 +59,18 @@ pub struct DeclarativeHtmlPluginConfig {
     pub manifest: SourcePluginManifest,
     pub base_url: String,
     pub search_url_template: String,
-    /// Optional template when mangaId is not already a full HTTPS URL (e.g. `https://example.org/manga/{mangaId}`).
+    /// Optional template used when search query is empty (popular / browse listing).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popular_url_template: Option<String>,
+    /// Optional template when mangaId is not already a full HTTPS URL, or when containing `{mangaUrl}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapters_url_template: Option<String>,
+    /// Optional HTTP method for chapter list fetch (`"GET"` default, or `"POST"` for Madara AJAX).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapters_method: Option<String>,
+    /// Optional path suffix appended to resolved manga URL for chapters (e.g. `"ajax/chapters/"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chapters_suffix: Option<String>,
     /// Optional template when chapterId is not already a full HTTPS URL.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pages_url_template: Option<String>,
@@ -84,6 +96,14 @@ impl DeclarativeHtmlSourcePlugin {
 
     pub fn validate(&self) -> Result<(), SourceError> {
         validate_sandboxed_url(&self.config.base_url, &self.config.manifest.allowed_hosts)?;
+        if let Some(ref m) = self.config.chapters_method {
+            let upper = m.trim().to_ascii_uppercase();
+            if upper != "GET" && upper != "POST" {
+                return Err(SourceError::InvalidManifest(format!(
+                    "Unsupported chaptersMethod: {m}"
+                )));
+            }
+        }
         // Pre-validate CSS selectors so malformed plugins fail fast on load.
         parse_selector(&self.config.search.item)?;
         parse_selector(&self.config.search.title)?;
@@ -115,9 +135,15 @@ impl DeclarativeHtmlSourcePlugin {
         query: &str,
         page: u32,
     ) -> Result<HttpRequestSpec, SourceError> {
-        let url = self
-            .config
-            .search_url_template
+        let tpl = if query.trim().is_empty() {
+            self.config
+                .popular_url_template
+                .as_deref()
+                .unwrap_or(&self.config.search_url_template)
+        } else {
+            &self.config.search_url_template
+        };
+        let url = tpl
             .replace("{query}", &crate::url_encode(query))
             .replace("{page}", &page.to_string());
         validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
@@ -133,20 +159,51 @@ impl DeclarativeHtmlSourcePlugin {
         &self,
         manga_id_or_url: &str,
     ) -> Result<HttpRequestSpec, SourceError> {
-        let url = if let Some(ref tpl) = self.config.chapters_url_template {
-            if manga_id_or_url.starts_with("https://") {
-                manga_id_or_url.to_string()
+        let base_manga_url = if manga_id_or_url.starts_with("https://") {
+            manga_id_or_url.to_string()
+        } else if let Some(ref tpl) = self.config.chapters_url_template {
+            if tpl.contains("{mangaUrl}") {
+                resolve_relative_url(&self.config.base_url, manga_id_or_url)?
             } else {
                 tpl.replace("{mangaId}", &crate::url_encode(manga_id_or_url))
             }
         } else {
             resolve_relative_url(&self.config.base_url, manga_id_or_url)?
         };
+
+        let url = if let Some(ref tpl) = self.config.chapters_url_template {
+            if tpl.contains("{mangaUrl}") {
+                tpl.replace("{mangaUrl}", base_manga_url.trim_end_matches('/'))
+            } else if let Some(ref suffix) = self.config.chapters_suffix {
+                append_url_suffix(&base_manga_url, suffix)
+            } else {
+                base_manga_url.clone()
+            }
+        } else if let Some(ref suffix) = self.config.chapters_suffix {
+            append_url_suffix(&base_manga_url, suffix)
+        } else {
+            base_manga_url.clone()
+        };
+
         validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
+        let method = self
+            .config
+            .chapters_method
+            .as_deref()
+            .map(|m| m.trim().to_ascii_uppercase())
+            .filter(|m| m == "POST")
+            .unwrap_or_else(|| "GET".to_string());
+
+        let mut headers = self.merged_headers();
+        if method == "POST" {
+            headers.insert("X-Requested-With".into(), "XMLHttpRequest".into());
+            headers.insert("Referer".into(), base_manga_url);
+        }
+
         Ok(HttpRequestSpec {
-            method: "GET".into(),
+            method,
             url,
-            headers: self.merged_headers(),
+            headers,
             body: None,
         })
     }
@@ -317,20 +374,37 @@ impl DeclarativeHtmlSourcePlugin {
         chapter_id: &str,
         html_body: &str,
     ) -> Result<SourcePageList, SourceError> {
-        let doc = Html::parse_document(html_body);
-        let img_sel = parse_selector(&self.config.pages.image)?;
         let mut page_urls = Vec::new();
 
-        for el in doc.select(&img_sel) {
-            let Some(raw_src) =
-                extract_image_attr_from_el(&el, self.config.pages.image_attr.as_deref())
-            else {
-                continue;
-            };
-            let resolved = resolve_relative_url(&self.config.base_url, &raw_src)?;
-            validate_sandboxed_url(&resolved, &self.config.manifest.allowed_hosts)?;
-            if !page_urls.contains(&resolved) {
-                page_urls.push(resolved);
+        if let Some(ref mode) = self.config.pages.script_json_extractor {
+            if mode.eq_ignore_ascii_case("ts_reader") {
+                for raw_src in extract_ts_reader_images(html_body) {
+                    if let Ok(resolved) = resolve_relative_url(&self.config.base_url, &raw_src) {
+                        if validate_sandboxed_url(&resolved, &self.config.manifest.allowed_hosts)
+                            .is_ok()
+                            && !page_urls.contains(&resolved)
+                        {
+                            page_urls.push(resolved);
+                        }
+                    }
+                }
+            }
+        }
+
+        if page_urls.is_empty() {
+            let doc = Html::parse_document(html_body);
+            let img_sel = parse_selector(&self.config.pages.image)?;
+            for el in doc.select(&img_sel) {
+                let Some(raw_src) =
+                    extract_image_attr_from_el(&el, self.config.pages.image_attr.as_deref())
+                else {
+                    continue;
+                };
+                let resolved = resolve_relative_url(&self.config.base_url, &raw_src)?;
+                validate_sandboxed_url(&resolved, &self.config.manifest.allowed_hosts)?;
+                if !page_urls.contains(&resolved) {
+                    page_urls.push(resolved);
+                }
             }
         }
 
@@ -341,10 +415,16 @@ impl DeclarativeHtmlSourcePlugin {
     }
 
     fn merged_headers(&self) -> BTreeMap<String, String> {
-        let mut h = BTreeMap::from([(
-            "Accept".to_string(),
-            "text/html,application/xhtml+xml".to_string(),
-        )]);
+        let mut h = BTreeMap::from([
+            (
+                "Accept".to_string(),
+                "text/html,application/xhtml+xml".to_string(),
+            ),
+            (
+                "Referer".to_string(),
+                format!("{}/", self.config.base_url.trim_end_matches('/')),
+            ),
+        ]);
         for (k, v) in &self.config.headers {
             if !k.chars().any(|c| c.is_control() || c == ':')
                 && !v.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
@@ -498,4 +578,83 @@ pub fn resolve_relative_url(base_url: &str, candidate: &str) -> Result<String, S
         let base_trimmed = base.trim_end_matches('/');
         Ok(format!("{base_trimmed}/{c}"))
     }
+}
+
+fn append_url_suffix(base: &str, suffix: &str) -> String {
+    let trimmed_suffix = suffix.trim().trim_start_matches('/');
+    if trimmed_suffix.is_empty() {
+        return base.to_string();
+    }
+    let clean_base = base.split(['?', '#']).next().unwrap_or(base).trim_end_matches('/');
+    format!("{clean_base}/{trimmed_suffix}")
+}
+
+/// Extracts page image URLs from MangaThemesia / WP-Manga `ts_reader.run({...})` inline scripts.
+pub fn extract_ts_reader_images(html_body: &str) -> Vec<String> {
+    let marker = "ts_reader.run";
+    let Some(start_idx) = html_body.find(marker) else {
+        return Vec::new();
+    };
+    let rest = &html_body[start_idx + marker.len()..];
+    let Some(brace_offset) = rest.find('{') else {
+        return Vec::new();
+    };
+    let json_slice = &rest[brace_offset..];
+    let Some(obj_str) = extract_balanced_json_object(json_slice) else {
+        return Vec::new();
+    };
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(obj_str) else {
+        return Vec::new();
+    };
+    let Some(sources) = val.get("sources").and_then(|s| s.as_array()) else {
+        return Vec::new();
+    };
+    for source in sources {
+        if let Some(images) = source.get("images").and_then(|i| i.as_array()) {
+            let urls: Vec<String> = images
+                .iter()
+                .filter_map(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string())
+                .collect();
+            if !urls.is_empty() {
+                return urls;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn extract_balanced_json_object(input: &str) -> Option<&str> {
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
+    for (idx, ch) in input.char_indices() {
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match ch {
+            '"' => in_string = true,
+            '{' => depth += 1,
+            '}' => {
+                if depth == 0 {
+                    return None;
+                }
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&input[..=idx]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
 }

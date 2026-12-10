@@ -1143,7 +1143,10 @@ mod tests {
             },
             base_url: "https://demo.example.org".into(),
             search_url_template: "https://demo.example.org/search?q={query}&p={page}".into(),
+            popular_url_template: None,
             chapters_url_template: Some("https://demo.example.org/series/{mangaId}".into()),
+            chapters_method: None,
+            chapters_suffix: None,
             pages_url_template: Some("https://demo.example.org/read/{chapterId}".into()),
             search: HtmlSearchSelectors {
                 item: ".card".into(),
@@ -1164,6 +1167,7 @@ mod tests {
             pages: HtmlPageSelectors {
                 image: ".reader img".into(),
                 image_attr: None,
+                script_json_extractor: None,
             },
             headers: BTreeMap::new(),
         }));

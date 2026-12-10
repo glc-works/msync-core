@@ -279,8 +279,17 @@ pub trait ContentSourceProvider: Send + Sync {
 pub struct DeclarativeJsonPluginConfig {
     pub manifest: SourcePluginManifest,
     pub search_url_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub popular_url_template: Option<String>,
     pub chapters_url_template: String,
     pub pages_url_template: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_url: Option<String>,
+    /// Optional JSON response schema (`"msync"` default, or `"heancms"` for HeanCMS / Iken APIs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub response_format: Option<String>,
+    #[serde(default)]
+    pub headers: BTreeMap<String, String>,
 }
 
 pub struct DeclarativeJsonSourcePlugin {
@@ -327,21 +336,54 @@ impl DeclarativeJsonSourcePlugin {
         Self { config }
     }
 
+    fn is_heancms(&self) -> bool {
+        self.config
+            .response_format
+            .as_deref()
+            .is_some_and(|f| f.eq_ignore_ascii_case("heancms") || f.eq_ignore_ascii_case("iken"))
+    }
+
+    fn merged_headers(&self) -> BTreeMap<String, String> {
+        let mut h = BTreeMap::from([("Accept".into(), "application/json".into())]);
+        if let Some(ref base) = self.config.base_url {
+            if !base.trim().is_empty() {
+                h.insert(
+                    "Referer".into(),
+                    format!("{}/", base.trim().trim_end_matches('/')),
+                );
+            }
+        }
+        for (k, v) in &self.config.headers {
+            if !k.chars().any(|c| c.is_control() || c == ':')
+                && !v.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
+            {
+                h.insert(k.clone(), v.clone());
+            }
+        }
+        h
+    }
+
     pub fn build_search_request(
         &self,
         query: &str,
         page: u32,
     ) -> Result<HttpRequestSpec, SourceError> {
-        let url = self
-            .config
-            .search_url_template
+        let tpl = if query.trim().is_empty() {
+            self.config
+                .popular_url_template
+                .as_deref()
+                .unwrap_or(&self.config.search_url_template)
+        } else {
+            &self.config.search_url_template
+        };
+        let url = tpl
             .replace("{query}", &url_encode(query))
             .replace("{page}", &page.to_string());
         validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
         Ok(HttpRequestSpec {
             method: "GET".into(),
             url,
-            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+            headers: self.merged_headers(),
             body: None,
         })
     }
@@ -355,26 +397,39 @@ impl DeclarativeJsonSourcePlugin {
         Ok(HttpRequestSpec {
             method: "GET".into(),
             url,
-            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+            headers: self.merged_headers(),
             body: None,
         })
     }
 
     pub fn build_pages_request(&self, chapter_id: &str) -> Result<HttpRequestSpec, SourceError> {
-        let url = self
-            .config
-            .pages_url_template
-            .replace("{chapterId}", &url_encode(chapter_id));
+        let url = if chapter_id.contains('/') && self.is_heancms() {
+            let encoded_path = chapter_id
+                .split('/')
+                .map(url_encode)
+                .collect::<Vec<_>>()
+                .join("/");
+            self.config
+                .pages_url_template
+                .replace("{chapterId}", &encoded_path)
+        } else {
+            self.config
+                .pages_url_template
+                .replace("{chapterId}", &url_encode(chapter_id))
+        };
         validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
         Ok(HttpRequestSpec {
             method: "GET".into(),
             url,
-            headers: BTreeMap::from([("Accept".into(), "application/json".into())]),
+            headers: self.merged_headers(),
             body: None,
         })
     }
 
     pub fn parse_search_json(&self, body: &str) -> Result<SourceSearchPage, SourceError> {
+        if self.is_heancms() {
+            return self.parse_heancms_search(body);
+        }
         let mut parsed: SourceSearchPage =
             serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))?;
         for item in &mut parsed.items {
@@ -384,16 +439,231 @@ impl DeclarativeJsonSourcePlugin {
     }
 
     pub fn parse_chapters_json(&self, body: &str) -> Result<Vec<SourceChapterItem>, SourceError> {
+        if self.is_heancms() {
+            return self.parse_heancms_chapters(body);
+        }
         serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))
     }
 
     pub fn parse_pages_json(&self, body: &str) -> Result<SourcePageList, SourceError> {
+        if self.is_heancms() {
+            return self.parse_heancms_pages(body);
+        }
         let parsed: SourcePageList =
             serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))?;
         for page_url in &parsed.page_urls {
             validate_sandboxed_url(page_url, &self.config.manifest.allowed_hosts)?;
         }
         Ok(parsed)
+    }
+
+    fn resolve_json_url(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let candidate = if trimmed.starts_with("https://") {
+            trimmed.to_string()
+        } else if let Some(ref base) = self.config.base_url {
+            resolve_relative_url(base, trimmed).ok()?
+        } else {
+            return None;
+        };
+        validate_sandboxed_url(&candidate, &self.config.manifest.allowed_hosts).ok()?;
+        Some(candidate)
+    }
+
+    fn parse_heancms_search(&self, body: &str) -> Result<SourceSearchPage, SourceError> {
+        let root: serde_json::Value =
+            serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))?;
+        let arr = root
+            .get("data")
+            .or_else(|| root.get("posts"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+        let has_next_page = root
+            .get("meta")
+            .map(|m| {
+                let cur = m.get("current_page").and_then(|v| v.as_u64()).unwrap_or(1);
+                let last = m.get("last_page").and_then(|v| v.as_u64()).unwrap_or(1);
+                cur < last
+            })
+            .unwrap_or(false);
+        let base = self
+            .config
+            .base_url
+            .as_deref()
+            .unwrap_or("")
+            .trim_end_matches('/');
+
+        let mut items = Vec::new();
+        for entry in arr {
+            let slug = entry
+                .get("series_slug")
+                .or_else(|| entry.get("slug"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let title = entry
+                .get("title")
+                .or_else(|| entry.get("postTitle"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (Some(slug), Some(title)) = (slug, title) else {
+                continue;
+            };
+            let thumb = entry
+                .get("thumbnail")
+                .or_else(|| entry.get("featuredImage"))
+                .and_then(|v| v.as_str())
+                .and_then(|s| self.resolve_json_url(s));
+            let author = entry
+                .get("author")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| s.to_string());
+            let raw_tags: Vec<String> = entry
+                .get("tags")
+                .or_else(|| entry.get("genres"))
+                .and_then(|v| v.as_array())
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|t| {
+                            t.as_str()
+                                .or_else(|| t.get("name").and_then(|n| n.as_str()))
+                                .map(|s| s.to_string())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            let item_url = if !base.is_empty() {
+                format!("{base}/series/{slug}")
+            } else {
+                slug.to_string()
+            };
+            items.push(SourceMangaItem {
+                id: slug.to_string(),
+                url: item_url,
+                title: title.to_string(),
+                author,
+                thumbnail_url: thumb,
+                canonical_tags: TagNormalizer::canonicalize_list(&raw_tags),
+            });
+        }
+        Ok(SourceSearchPage {
+            has_next_page,
+            items,
+        })
+    }
+
+    fn parse_heancms_chapters(&self, body: &str) -> Result<Vec<SourceChapterItem>, SourceError> {
+        let root: serde_json::Value =
+            serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))?;
+        let series_slug = root
+            .get("series_slug")
+            .or_else(|| root.get("slug"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("");
+
+        let mut raw_chapters: Vec<&serde_json::Value> = Vec::new();
+        if let Some(seasons) = root.get("seasons").and_then(|v| v.as_array()) {
+            for season in seasons {
+                if let Some(chs) = season.get("chapters").and_then(|v| v.as_array()) {
+                    raw_chapters.extend(chs.iter());
+                }
+            }
+        } else if let Some(chs) = root
+            .get("chapters")
+            .or_else(|| root.get("data"))
+            .and_then(|v| v.as_array())
+        {
+            raw_chapters.extend(chs.iter());
+        }
+
+        let mut chapters = Vec::new();
+        for ch in raw_chapters {
+            let slug = ch
+                .get("chapter_slug")
+                .or_else(|| ch.get("slug"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let name = ch
+                .get("chapter_name")
+                .or_else(|| ch.get("name"))
+                .or_else(|| ch.get("title"))
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let (Some(slug), Some(name)) = (slug, name) else {
+                continue;
+            };
+            let title_extra = ch
+                .get("chapter_title")
+                .and_then(|v| v.as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let full_name = match title_extra {
+                Some(extra) if !name.contains(extra) => format!("{name} - {extra}"),
+                _ => name.to_string(),
+            };
+            let id = if !series_slug.is_empty() && !slug.contains('/') {
+                format!("{series_slug}/{slug}")
+            } else {
+                slug.to_string()
+            };
+            let parsed = msync_canon::ChapterNumberNormalizer::parse(&full_name, None);
+            chapters.push(SourceChapterItem {
+                id: id.clone(),
+                url: id,
+                name: full_name,
+                chapter_number: parsed.number,
+                scanlator: None,
+            });
+        }
+        Ok(chapters)
+    }
+
+    fn parse_heancms_pages(&self, body: &str) -> Result<SourcePageList, SourceError> {
+        let root: serde_json::Value =
+            serde_json::from_str(body).map_err(|e| SourceError::Runtime(e.to_string()))?;
+        let images_val = root
+            .get("chapter")
+            .and_then(|c| c.get("chapter_data"))
+            .and_then(|d| d.get("images"))
+            .or_else(|| root.get("chapter_data").and_then(|d| d.get("images")))
+            .or_else(|| root.get("data"))
+            .or_else(|| root.get("images"))
+            .and_then(|v| v.as_array())
+            .cloned()
+            .unwrap_or_default();
+
+        let mut page_urls = Vec::new();
+        for img in images_val {
+            let raw = img
+                .as_str()
+                .or_else(|| img.get("url").and_then(|u| u.as_str()));
+            if let Some(raw_url) = raw {
+                if let Some(resolved) = self.resolve_json_url(raw_url) {
+                    if !page_urls.contains(&resolved) {
+                        page_urls.push(resolved);
+                    }
+                }
+            }
+        }
+        let chapter_id = root
+            .get("chapter")
+            .and_then(|c| c.get("chapter_slug"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        Ok(SourcePageList {
+            chapter_id,
+            page_urls,
+        })
     }
 }
 
@@ -789,10 +1059,14 @@ mod tests {
                 },
                 search_url_template: "https://api.example-manga.org/search?q={query}&page={page}"
                     .into(),
+                popular_url_template: None,
                 chapters_url_template: "https://api.example-manga.org/manga/{mangaId}/chapters"
                     .into(),
                 pages_url_template: "https://api.example-manga.org/chapter/{chapterId}/pages"
                     .into(),
+                base_url: None,
+                response_format: None,
+                headers: BTreeMap::new(),
             },
         ))
     }
@@ -912,7 +1186,10 @@ mod tests {
             },
             base_url: "https://demo-reader.example".into(),
             search_url_template: "https://demo-reader.example/search?q={query}&p={page}".into(),
+            popular_url_template: None,
             chapters_url_template: None,
+            chapters_method: None,
+            chapters_suffix: None,
             pages_url_template: None,
             headers: BTreeMap::new(),
             search: HtmlSearchSelectors {
@@ -934,6 +1211,7 @@ mod tests {
             pages: HtmlPageSelectors {
                 image: "#reader img.page".into(),
                 image_attr: None,
+                script_json_extractor: None,
             },
         };
 
@@ -1156,5 +1434,217 @@ mod tests {
             verify_plugin_bundle_hash(b"tampered", &digest),
             Err(SourceError::SignatureInvalid(_))
         ));
+    }
+
+    #[test]
+    fn mangathemesia_ts_reader_and_popular_template_work_end_to_end() {
+        let cfg = DeclarativeHtmlPluginConfig {
+            manifest: SourcePluginManifest {
+                plugin_id: "id.themesia.demo".into(),
+                name: "Themesia Demo".into(),
+                lang: "id".into(),
+                version: "1.0.0".into(),
+                abi_version: PLUGIN_ABI_VERSION,
+                is_nsfw: false,
+                allowed_hosts: vec!["themesia.example".into()],
+                max_requests_per_minute: 30,
+            },
+            base_url: "https://themesia.example".into(),
+            search_url_template: "https://themesia.example/?s={query}&paged={page}".into(),
+            popular_url_template: Some(
+                "https://themesia.example/manga/?order=popular&page={page}".into(),
+            ),
+            chapters_url_template: None,
+            chapters_method: None,
+            chapters_suffix: None,
+            pages_url_template: None,
+            headers: BTreeMap::new(),
+            search: HtmlSearchSelectors {
+                item: ".bs .bsx".into(),
+                title: ".tt".into(),
+                url: "a".into(),
+                cover: Some("img".into()),
+                cover_attr: None,
+                author: None,
+                tags: None,
+                next_page: Some("a.r".into()),
+            },
+            chapters: HtmlChapterSelectors {
+                item: "#chapterlist li".into(),
+                name: ".chapternum".into(),
+                url: "a".into(),
+                scanlator: None,
+            },
+            pages: HtmlPageSelectors {
+                image: "#readerarea img".into(),
+                image_attr: None,
+                script_json_extractor: Some("ts_reader".into()),
+            },
+        };
+        let plugin = DeclarativeHtmlSourcePlugin::new(cfg);
+        let pop_req = plugin.build_search_request("", 2).unwrap();
+        assert_eq!(
+            pop_req.url,
+            "https://themesia.example/manga/?order=popular&page=2"
+        );
+        assert_eq!(
+            pop_req.headers.get("Referer").map(String::as_str),
+            Some("https://themesia.example/")
+        );
+
+        let reader_html = r#"
+            <html><body>
+            <div id="readerarea"></div>
+            <script>
+            ts_reader.run({"post_id":12,"sources":[{"source":"Server 1","images":["https://cdn.themesia.example/ch1/01.webp","https://cdn.themesia.example/ch1/02.webp"]}]});
+            </script>
+            </body></html>
+        "#;
+        let pages = plugin.parse_pages_html("ch-1", reader_html).unwrap();
+        assert_eq!(
+            pages.page_urls,
+            vec![
+                "https://cdn.themesia.example/ch1/01.webp",
+                "https://cdn.themesia.example/ch1/02.webp"
+            ]
+        );
+    }
+
+    #[test]
+    fn madara_post_ajax_chapters_sets_method_suffix_and_headers() {
+        let cfg = DeclarativeHtmlPluginConfig {
+            manifest: SourcePluginManifest {
+                plugin_id: "en.madara.demo".into(),
+                name: "Madara Demo".into(),
+                lang: "en".into(),
+                version: "1.0.0".into(),
+                abi_version: PLUGIN_ABI_VERSION,
+                is_nsfw: false,
+                allowed_hosts: vec!["madara.example".into()],
+                max_requests_per_minute: 30,
+            },
+            base_url: "https://madara.example".into(),
+            search_url_template: "https://madara.example/page/{page}/?s={query}&post_type=wp-manga"
+                .into(),
+            popular_url_template: Some(
+                "https://madara.example/manga/page/{page}/?m_orderby=views".into(),
+            ),
+            chapters_url_template: None,
+            chapters_method: Some("POST".into()),
+            chapters_suffix: Some("ajax/chapters/".into()),
+            pages_url_template: None,
+            headers: BTreeMap::new(),
+            search: HtmlSearchSelectors {
+                item: ".page-item-detail".into(),
+                title: ".post-title a".into(),
+                url: ".post-title a".into(),
+                cover: Some("img".into()),
+                cover_attr: None,
+                author: None,
+                tags: None,
+                next_page: Some("a.nextpostslink".into()),
+            },
+            chapters: HtmlChapterSelectors {
+                item: "li.wp-manga-chapter".into(),
+                name: "a".into(),
+                url: "a".into(),
+                scanlator: None,
+            },
+            pages: HtmlPageSelectors {
+                image: ".reading-content img".into(),
+                image_attr: None,
+                script_json_extractor: None,
+            },
+        };
+        let plugin = DeclarativeHtmlSourcePlugin::new(cfg);
+        plugin.validate().unwrap();
+        let ch_req = plugin
+            .build_chapters_request("https://madara.example/manga/omni-reader/")
+            .unwrap();
+        assert_eq!(ch_req.method, "POST");
+        assert_eq!(
+            ch_req.url,
+            "https://madara.example/manga/omni-reader/ajax/chapters/"
+        );
+        assert_eq!(
+            ch_req.headers.get("X-Requested-With").map(String::as_str),
+            Some("XMLHttpRequest")
+        );
+        assert_eq!(
+            ch_req.headers.get("Referer").map(String::as_str),
+            Some("https://madara.example/manga/omni-reader/")
+        );
+    }
+
+    #[test]
+    fn heancms_json_response_format_parses_search_chapters_and_pages() {
+        let plugin = DeclarativeJsonSourcePlugin::new(DeclarativeJsonPluginConfig {
+            manifest: SourcePluginManifest {
+                plugin_id: "en.hean.demo".into(),
+                name: "Hean Demo".into(),
+                lang: "en".into(),
+                version: "1.0.0".into(),
+                abi_version: PLUGIN_ABI_VERSION,
+                is_nsfw: false,
+                allowed_hosts: vec!["hean.example".into()],
+                max_requests_per_minute: 30,
+            },
+            search_url_template: "https://api.hean.example/query?query_string={query}&page={page}"
+                .into(),
+            popular_url_template: Some(
+                "https://api.hean.example/query?page={page}&orderBy=total_views".into(),
+            ),
+            chapters_url_template: "https://api.hean.example/series/{mangaId}".into(),
+            pages_url_template: "https://api.hean.example/chapter/{chapterId}".into(),
+            base_url: Some("https://hean.example".into()),
+            response_format: Some("heancms".into()),
+            headers: BTreeMap::new(),
+        });
+
+        let search_body = r#"{
+            "meta": {"current_page": 1, "last_page": 3},
+            "data": [{
+                "series_slug": "nano-machine",
+                "title": "Nano Machine",
+                "thumbnail": "https://cdn.hean.example/covers/nm.jpg",
+                "author": "Han-Joong-Wueol-Ya",
+                "tags": [{"name": "Action"}, {"name": "Martial Arts"}]
+            }]
+        }"#;
+        let search = plugin.parse_search_json(search_body).unwrap();
+        assert!(search.has_next_page);
+        assert_eq!(search.items.len(), 1);
+        assert_eq!(search.items[0].id, "nano-machine");
+        assert_eq!(search.items[0].url, "https://hean.example/series/nano-machine");
+
+        let ch_body = r#"{
+            "series_slug": "nano-machine",
+            "seasons": [{"chapters": [
+                {"chapter_slug": "chapter-210", "chapter_name": "Chapter 210", "chapter_title": "Awakening"}
+            ]}]
+        }"#;
+        let chapters = plugin.parse_chapters_json(ch_body).unwrap();
+        assert_eq!(chapters.len(), 1);
+        assert_eq!(chapters[0].id, "nano-machine/chapter-210");
+        assert_eq!(chapters[0].chapter_number, Some(210.0));
+
+        let pg_req = plugin.build_pages_request(&chapters[0].id).unwrap();
+        assert_eq!(
+            pg_req.url,
+            "https://api.hean.example/chapter/nano-machine/chapter-210"
+        );
+        let pg_body = r#"{
+            "chapter": {
+                "chapter_slug": "chapter-210",
+                "chapter_data": {
+                    "images": [
+                        "https://cdn.hean.example/nm/210/1.webp",
+                        "https://cdn.hean.example/nm/210/2.webp"
+                    ]
+                }
+            }
+        }"#;
+        let pages = plugin.parse_pages_json(pg_body).unwrap();
+        assert_eq!(pages.page_urls.len(), 2);
     }
 }
