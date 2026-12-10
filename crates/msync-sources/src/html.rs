@@ -585,7 +585,11 @@ fn append_url_suffix(base: &str, suffix: &str) -> String {
     if trimmed_suffix.is_empty() {
         return base.to_string();
     }
-    let clean_base = base.split(['?', '#']).next().unwrap_or(base).trim_end_matches('/');
+    let clean_base = base
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(base)
+        .trim_end_matches('/');
     format!("{clean_base}/{trimmed_suffix}")
 }
 

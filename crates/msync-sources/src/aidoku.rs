@@ -27,7 +27,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::io::{Cursor, Read};
 use std::rc::Rc;
 use url::Url;
-use wasmi::{Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder};
+use wasmi::{
+    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+};
 use zip::ZipArchive;
 
 pub const AIDOKU_MAX_AIX_BYTES: usize = 20 * 1024 * 1024; // 20 MiB
@@ -390,8 +392,9 @@ pub fn parse_aidoku_source_list(
     validate_https_no_ssrf(index_url)?;
     let base_url = Url::parse(index_url.trim())
         .map_err(|e| SourceError::InvalidManifest(format!("Malformed index URL: {e}")))?;
-    let raw: RawAidokuSourceList = serde_json::from_str(index_json)
-        .map_err(|e| SourceError::InvalidManifest(format!("Invalid Aidoku source list JSON: {e}")))?;
+    let raw: RawAidokuSourceList = serde_json::from_str(index_json).map_err(|e| {
+        SourceError::InvalidManifest(format!("Invalid Aidoku source list JSON: {e}"))
+    })?;
     if raw.sources.is_empty() {
         return Err(SourceError::InvalidManifest(
             "Aidoku source list contains no sources".into(),
@@ -538,8 +541,9 @@ fn extract_aix(aix_bytes: &[u8]) -> Result<ExtractedAix, SourceError> {
         }
     }
 
-    let source_raw = source_json_str
-        .ok_or_else(|| SourceError::InvalidManifest("Missing Payload/source.json in .aix".into()))?;
+    let source_raw = source_json_str.ok_or_else(|| {
+        SourceError::InvalidManifest("Missing Payload/source.json in .aix".into())
+    })?;
     let parsed: RawSourceJson = serde_json::from_str(&source_raw)
         .map_err(|e| SourceError::InvalidManifest(format!("Invalid Payload/source.json: {e}")))?;
     let wasm = wasm_bytes
@@ -574,10 +578,9 @@ fn collect_settings_defaults(val: &serde_json::Value, out: &mut HashMap<String, 
             }
         }
         serde_json::Value::Object(map) => {
-            if let (Some(key), Some(def)) = (
-                map.get("key").and_then(|v| v.as_str()),
-                map.get("default"),
-            ) {
+            if let (Some(key), Some(def)) =
+                (map.get("key").and_then(|v| v.as_str()), map.get("default"))
+            {
                 if let Some(dv) = json_to_default_value(def) {
                     out.insert(key.to_string(), dv);
                 }
@@ -649,11 +652,13 @@ pub fn inspect_aidoku_aix(aix_bytes: &[u8]) -> Result<AidokuAixInfo, SourceError
         ));
     }
 
-    let base_url = extracted
-        .info
-        .url
-        .clone()
-        .or_else(|| extracted.info.urls.as_ref().and_then(|u| u.first().cloned()));
+    let base_url = extracted.info.url.clone().or_else(|| {
+        extracted
+            .info
+            .urls
+            .as_ref()
+            .and_then(|u| u.first().cloned())
+    });
     let rating = AidokuContentRating::from_u8(extracted.info.content_rating);
 
     Ok(AidokuAixInfo {
@@ -861,10 +866,7 @@ struct HostState<'a> {
 }
 
 impl<'a> HostState<'a> {
-    fn new(
-        http: &'a dyn AidokuHttpClient,
-        defaults: HashMap<String, DefaultValue>,
-    ) -> Self {
+    fn new(http: &'a dyn AidokuHttpClient, defaults: HashMap<String, DefaultValue>) -> Self {
         let limits = StoreLimitsBuilder::new()
             .memory_size((AIDOKU_MAX_MEMORY_PAGES as usize) * 65_536)
             .tables(8)
@@ -951,10 +953,7 @@ fn execute_net_send(caller: &mut Caller<'_, HostState<'_>>, rid: i32) -> i32 {
             return -4;
         }
         let mut headers = req.headers.clone();
-        if !headers
-            .keys()
-            .any(|k| k.eq_ignore_ascii_case("user-agent"))
-        {
+        if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
             headers.insert("User-Agent".into(), DEFAULT_USER_AGENT.into());
         }
         AidokuHttpRequest {
@@ -1009,7 +1008,8 @@ fn execute_net_send(caller: &mut Caller<'_, HostState<'_>>, rid: i32) -> i32 {
 }
 
 fn register_aidoku_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), SourceError> {
-    let map_err = |e: wasmi::errors::LinkerError| SourceError::Runtime(format!("WASM linker error: {e}"));
+    let map_err =
+        |e: wasmi::errors::LinkerError| SourceError::Runtime(format!("WASM linker error: {e}"));
 
     // env
     linker
@@ -1031,14 +1031,18 @@ fn register_aidoku_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sou
         )
         .map_err(map_err)?;
     linker
-        .func_wrap("env", "sleep", |_c: Caller<'_, HostState<'_>>, secs: i32| {
-            #[cfg(not(target_arch = "wasm32"))]
-            if secs > 0 {
-                std::thread::sleep(std::time::Duration::from_secs((secs as u64).min(5)));
-            }
-            #[cfg(target_arch = "wasm32")]
-            let _ = secs;
-        })
+        .func_wrap(
+            "env",
+            "sleep",
+            |_c: Caller<'_, HostState<'_>>, secs: i32| {
+                #[cfg(not(target_arch = "wasm32"))]
+                if secs > 0 {
+                    std::thread::sleep(std::time::Duration::from_secs((secs as u64).min(5)));
+                }
+                #[cfg(target_arch = "wasm32")]
+                let _ = secs;
+            },
+        )
         .map_err(map_err)?;
     linker
         .func_wrap(
@@ -1050,9 +1054,13 @@ fn register_aidoku_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sou
 
     // std
     linker
-        .func_wrap("std", "destroy", |mut c: Caller<'_, HostState<'_>>, rid: i32| {
-            c.data_mut().store.remove(&rid);
-        })
+        .func_wrap(
+            "std",
+            "destroy",
+            |mut c: Caller<'_, HostState<'_>>, rid: i32| {
+                c.data_mut().store.remove(&rid);
+            },
+        )
         .map_err(map_err)?;
     linker
         .func_wrap(
@@ -1113,9 +1121,11 @@ fn register_aidoku_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sou
         )
         .map_err(map_err)?;
     linker
-        .func_wrap("std", "utc_offset", |_c: Caller<'_, HostState<'_>>| -> i64 {
-            0
-        })
+        .func_wrap(
+            "std",
+            "utc_offset",
+            |_c: Caller<'_, HostState<'_>>| -> i64 { 0 },
+        )
         .map_err(map_err)?;
     linker
         .func_wrap(
@@ -1412,10 +1422,7 @@ fn register_aidoku_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sou
                 let Some(StoreItem::Request(req)) = c.data().store.get(&rid) else {
                     return -1;
                 };
-                req.response
-                    .as_ref()
-                    .map(|r| r.status as i32)
-                    .unwrap_or(-8)
+                req.response.as_ref().map(|r| r.status as i32).unwrap_or(-8)
             },
         )
         .map_err(map_err)?;
@@ -1501,7 +1508,9 @@ fn register_aidoku_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sou
 }
 
 fn register_html_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), SourceError> {
-    let map_err = |e: wasmi::errors::LinkerError| SourceError::Runtime(format!("WASM html linker error: {e}"));
+    let map_err = |e: wasmi::errors::LinkerError| {
+        SourceError::Runtime(format!("WASM html linker error: {e}"))
+    };
 
     linker
         .func_wrap(
@@ -1694,9 +1703,14 @@ fn register_html_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sourc
             "text",
             |mut c: Caller<'_, HostState<'_>>, rid: i32| -> i32 {
                 let val = match c.data().store.get(&rid) {
-                    Some(StoreItem::HtmlDocument(d)) => {
-                        Some(d.html.root_element().text().collect::<String>().trim().to_string())
-                    }
+                    Some(StoreItem::HtmlDocument(d)) => Some(
+                        d.html
+                            .root_element()
+                            .text()
+                            .collect::<String>()
+                            .trim()
+                            .to_string(),
+                    ),
                     Some(StoreItem::HtmlElement(e)) | Some(StoreItem::HtmlNode(e)) => e.text(true),
                     Some(StoreItem::HtmlElementList(els)) => Some(
                         els.iter()
@@ -1822,9 +1836,9 @@ fn register_html_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sourc
             "id",
             |mut c: Caller<'_, HostState<'_>>, rid: i32| -> i32 {
                 let val = match c.data().store.get(&rid) {
-                    Some(StoreItem::HtmlElement(e)) => {
-                        e.element_ref().and_then(|el| el.value().id().map(str::to_string))
-                    }
+                    Some(StoreItem::HtmlElement(e)) => e
+                        .element_ref()
+                        .and_then(|el| el.value().id().map(str::to_string)),
                     _ => return -1,
                 };
                 match val {
@@ -2169,9 +2183,11 @@ fn register_html_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sourc
             .map_err(map_err)?;
     }
     linker
-        .func_wrap("html", "remove", |_c: Caller<'_, HostState<'_>>, _r: i32| -> i32 {
-            -1
-        })
+        .func_wrap(
+            "html",
+            "remove",
+            |_c: Caller<'_, HostState<'_>>, _r: i32| -> i32 { -1 },
+        )
         .map_err(map_err)?;
 
     Ok(())
@@ -2179,11 +2195,17 @@ fn register_html_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sourc
 
 #[allow(clippy::too_many_arguments)]
 fn register_js_and_canvas_stubs(linker: &mut Linker<HostState<'_>>) -> Result<(), SourceError> {
-    let map_err = |e: wasmi::errors::LinkerError| SourceError::Runtime(format!("WASM stub linker error: {e}"));
+    let map_err = |e: wasmi::errors::LinkerError| {
+        SourceError::Runtime(format!("WASM stub linker error: {e}"))
+    };
 
     // js
     linker
-        .func_wrap("js", "context_create", |_c: Caller<'_, HostState<'_>>| -> i32 { -2 })
+        .func_wrap(
+            "js",
+            "context_create",
+            |_c: Caller<'_, HostState<'_>>| -> i32 { -2 },
+        )
         .map_err(map_err)?;
     for name in ["context_eval", "context_eval_async", "context_get"] {
         linker
@@ -2195,7 +2217,11 @@ fn register_js_and_canvas_stubs(linker: &mut Linker<HostState<'_>>) -> Result<()
             .map_err(map_err)?;
     }
     linker
-        .func_wrap("js", "webview_create", |_c: Caller<'_, HostState<'_>>| -> i32 { -2 })
+        .func_wrap(
+            "js",
+            "webview_create",
+            |_c: Caller<'_, HostState<'_>>| -> i32 { -2 },
+        )
         .map_err(map_err)?;
     linker
         .func_wrap(
@@ -2244,13 +2270,9 @@ fn register_js_and_canvas_stubs(linker: &mut Linker<HostState<'_>>) -> Result<()
         .func_wrap(
             "js",
             "webview_add_user_script",
-            |_c: Caller<'_, HostState<'_>>,
-             _r: i32,
-             _p: u32,
-             _l: u32,
-             _e: i32,
-             _m: i32|
-             -> i32 { -2 },
+            |_c: Caller<'_, HostState<'_>>, _r: i32, _p: u32, _l: u32, _e: i32, _m: i32| -> i32 {
+                -2
+            },
         )
         .map_err(map_err)?;
     linker
@@ -2568,7 +2590,9 @@ impl<'a> RunningAidoku<'a> {
         let mut header = [0u8; 8];
         self.memory
             .read(&self.store, ptr as usize, &mut header)
-            .map_err(|e| SourceError::Runtime(format!("Failed reading Aidoku result header: {e}")))?;
+            .map_err(|e| {
+                SourceError::Runtime(format!("Failed reading Aidoku result header: {e}"))
+            })?;
         let first = i32::from_le_bytes([header[0], header[1], header[2], header[3]]);
         if first == -1 {
             let mut len_buf = [0u8; 4];
@@ -2602,7 +2626,10 @@ impl<'a> RunningAidoku<'a> {
     }
 
     fn free_result(&mut self, ptr: i32) {
-        if let Ok(free_fn) = self.instance.get_typed_func::<i32, ()>(&self.store, "free_result") {
+        if let Ok(free_fn) = self
+            .instance
+            .get_typed_func::<i32, ()>(&self.store, "free_result")
+        {
             let _ = free_fn.call(&mut self.store, ptr);
         }
     }
@@ -2790,8 +2817,14 @@ pub fn aidoku_manga_update(
             key: updated.key,
             title: updated.title,
             cover: updated.cover,
-            author: updated.authors.map(|v| v.join(", ")).filter(|s| !s.is_empty()),
-            artist: updated.artists.map(|v| v.join(", ")).filter(|s| !s.is_empty()),
+            author: updated
+                .authors
+                .map(|v| v.join(", "))
+                .filter(|s| !s.is_empty()),
+            artist: updated
+                .artists
+                .map(|v| v.join(", "))
+                .filter(|s| !s.is_empty()),
             description: updated.description,
             url: updated.url,
             status: updated.status as u8,

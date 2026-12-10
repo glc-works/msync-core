@@ -15,8 +15,8 @@ pub mod wasm_plugin;
 pub use aidoku::{
     aidoku_manga_update, aidoku_page_list, aidoku_search, inspect_aidoku_aix,
     parse_aidoku_source_list, AidokuAixInfo, AidokuContentRating, AidokuHttpClient,
-    AidokuHttpRequest, AidokuHttpResponse, AidokuMangaDetails, AidokuMangaUpdate,
-    AidokuPageResult, AidokuRepoEntry, AidokuRepoSummary,
+    AidokuHttpRequest, AidokuHttpResponse, AidokuMangaDetails, AidokuMangaUpdate, AidokuPageResult,
+    AidokuRepoEntry, AidokuRepoSummary,
 };
 pub use html::{
     resolve_relative_url, DeclarativeHtmlPluginConfig, DeclarativeHtmlSourcePlugin,
@@ -1615,7 +1615,10 @@ mod tests {
         assert!(search.has_next_page);
         assert_eq!(search.items.len(), 1);
         assert_eq!(search.items[0].id, "nano-machine");
-        assert_eq!(search.items[0].url, "https://hean.example/series/nano-machine");
+        assert_eq!(
+            search.items[0].url,
+            "https://hean.example/series/nano-machine"
+        );
 
         let ch_body = r#"{
             "series_slug": "nano-machine",
