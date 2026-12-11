@@ -6,5 +6,5 @@ pub mod s3;
 pub mod webdav;
 
 pub use merge::{ChapterState, HistoryState, MangaState, MergeReport, SyncSnapshotState};
-pub use s3::{parse_s3_list_objects_keys, S3SigV4Signer, S3SignParams};
+pub use s3::{parse_s3_list_objects_keys, S3SigV4Signer, S3SignError, S3SignParams};
 pub use webdav::parse_webdav_propfind_hrefs;

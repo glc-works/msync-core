@@ -55,6 +55,8 @@ pub struct WasmSandboxPluginConfig {
     pub max_fuel: u64,
     #[serde(default = "default_max_memory_pages")]
     pub max_memory_pages: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supports_latest: Option<bool>,
 }
 
 #[derive(Debug, Serialize)]
@@ -283,6 +285,7 @@ impl WasmSandboxSourcePlugin {
                 spec.method
             )));
         }
+        spec.headers.retain(|k, v| crate::is_valid_header(k, v));
         validate_sandboxed_url(&spec.url, &self.config.manifest.allowed_hosts)?;
         Ok(spec)
     }
@@ -316,6 +319,9 @@ impl WasmSandboxSourcePlugin {
                         .iter()
                         .filter_map(|t| TagNormalizer::canonicalize(t).map(|c| c.id))
                         .collect();
+                    if item.url.starts_with("http://") || item.url.starts_with("https://") {
+                        validate_sandboxed_url(&item.url, &self.config.manifest.allowed_hosts)?;
+                    }
                     if let Some(ref thumb) = item.thumbnail_url {
                         if !thumb.trim().is_empty()
                             && validate_sandboxed_url(thumb, &self.config.manifest.allowed_hosts)
@@ -358,6 +364,10 @@ impl ContentSourceProvider for WasmSandboxSourcePlugin {
         let action = PluginAction::Search {
             query: query.to_string(),
             page,
+            sort: None,
+            status: None,
+            genre: None,
+            hide_locked: None,
         };
         let req = self.build_request(&action)?;
         let resp = http.execute(&req)?;
@@ -493,6 +503,7 @@ mod tests {
             wasm_base64: build_wat_plugin_b64(req_json, parse_json),
             max_fuel: DEFAULT_WASM_MAX_FUEL,
             max_memory_pages: DEFAULT_WASM_MAX_MEMORY_PAGES,
+            supports_latest: Some(true),
         };
         let bundle = PluginBundle::WasmSandbox(Box::new(cfg.clone()));
         bundle.validate().expect("valid WASM bundle");
@@ -500,6 +511,10 @@ mod tests {
         let action = PluginAction::Search {
             query: "frieren".into(),
             page: 1,
+            sort: Some("latest".into()),
+            status: None,
+            genre: None,
+            hide_locked: Some(true),
         };
         let spec = build_plugin_request(&bundle, NsfwPolicy::Block, &action).unwrap();
         assert_eq!(spec.method, "POST");
@@ -575,12 +590,17 @@ mod tests {
             wasm_base64: BASE64.encode(wasm),
             max_fuel: 50_000,
             max_memory_pages: 4,
+            supports_latest: None,
         });
         plugin.validate().unwrap();
         let err = plugin
             .build_request(&PluginAction::Search {
                 query: "x".into(),
                 page: 1,
+                sort: None,
+                status: None,
+                genre: None,
+                hide_locked: None,
             })
             .unwrap_err();
         assert!(matches!(err, SourceError::Runtime(msg) if msg.contains("trapped")));
@@ -595,6 +615,7 @@ mod tests {
             wasm_base64: build_wat_plugin_b64(ssrf_req, ok_parse),
             max_fuel: DEFAULT_WASM_MAX_FUEL,
             max_memory_pages: DEFAULT_WASM_MAX_MEMORY_PAGES,
+            supports_latest: None,
         });
         assert!(matches!(
             plugin.build_request(&PluginAction::Pages {
@@ -610,6 +631,7 @@ mod tests {
             wasm_base64: build_wat_plugin_b64(ok_req, ok_parse),
             max_fuel: DEFAULT_WASM_MAX_FUEL,
             max_memory_pages: DEFAULT_WASM_MAX_MEMORY_PAGES,
+            supports_latest: None,
         });
         assert!(matches!(
             plugin2.parse_response(
@@ -640,6 +662,7 @@ mod tests {
             wasm_base64: BASE64.encode(wat::parse_str(with_import).unwrap()),
             max_fuel: DEFAULT_WASM_MAX_FUEL,
             max_memory_pages: 4,
+            supports_latest: None,
         });
         assert!(matches!(
             p_imp.validate(),
@@ -657,6 +680,7 @@ mod tests {
             wasm_base64: BASE64.encode(wat::parse_str(mem_bomb).unwrap()),
             max_fuel: DEFAULT_WASM_MAX_FUEL,
             max_memory_pages: 4,
+            supports_latest: None,
         });
         assert!(matches!(
             p_mem.validate(),

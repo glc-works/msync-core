@@ -526,6 +526,7 @@ fn run(args: &[String]) -> Result<(), String> {
                         wasm_base64: BASE64.encode(&wasm_bytes),
                         max_fuel: DEFAULT_WASM_MAX_FUEL,
                         max_memory_pages: DEFAULT_WASM_MAX_MEMORY_PAGES,
+                        supports_latest: None,
                     }));
                     bundle.validate().map_err(|e| e.to_string())?;
                     let pretty =
