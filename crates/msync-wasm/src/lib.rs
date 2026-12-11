@@ -3,6 +3,11 @@
 use wasm_bindgen::prelude::*;
 
 #[wasm_bindgen]
+pub fn core_info() -> String {
+    msync_ffi::core_info_json()
+}
+
+#[wasm_bindgen]
 pub fn canonicalize_tag(raw: &str) -> String {
     msync_ffi::canonicalize_tag_json(raw)
 }

@@ -62,6 +62,9 @@ pub struct DeclarativeHtmlPluginConfig {
     /// Optional template used when search query is empty (popular / browse listing).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popular_url_template: Option<String>,
+    /// Optional template used when browsing latest updates (`sort = "latest"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_url_template: Option<String>,
     /// Optional template when mangaId is not already a full HTTPS URL, or when containing `{mangaUrl}`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub chapters_url_template: Option<String>,
@@ -135,17 +138,39 @@ impl DeclarativeHtmlSourcePlugin {
         query: &str,
         page: u32,
     ) -> Result<HttpRequestSpec, SourceError> {
+        self.build_search_request_with_filters(query, page, None, None, None)
+    }
+
+    pub fn build_search_request_with_filters(
+        &self,
+        query: &str,
+        page: u32,
+        sort: Option<&str>,
+        status: Option<&str>,
+        genre: Option<&str>,
+    ) -> Result<HttpRequestSpec, SourceError> {
         let tpl = if query.trim().is_empty() {
-            self.config
-                .popular_url_template
-                .as_deref()
-                .unwrap_or(&self.config.search_url_template)
+            if sort.is_some_and(|s| s.eq_ignore_ascii_case("latest")) {
+                self.config
+                    .latest_url_template
+                    .as_deref()
+                    .or(self.config.popular_url_template.as_deref())
+                    .unwrap_or(&self.config.search_url_template)
+            } else {
+                self.config
+                    .popular_url_template
+                    .as_deref()
+                    .unwrap_or(&self.config.search_url_template)
+            }
         } else {
             &self.config.search_url_template
         };
         let url = tpl
             .replace("{query}", &crate::url_encode(query))
-            .replace("{page}", &page.to_string());
+            .replace("{page}", &page.to_string())
+            .replace("{sort}", &crate::url_encode(sort.unwrap_or("")))
+            .replace("{status}", &crate::url_encode(status.unwrap_or("")))
+            .replace("{genre}", &crate::url_encode(genre.unwrap_or("")));
         validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
         Ok(HttpRequestSpec {
             method: "GET".into(),
@@ -197,7 +222,16 @@ impl DeclarativeHtmlSourcePlugin {
         let mut headers = self.merged_headers();
         if method == "POST" {
             headers.insert("X-Requested-With".into(), "XMLHttpRequest".into());
-            headers.insert("Referer".into(), base_manga_url);
+            let clean_referer = base_manga_url
+                .split(['?', '#'])
+                .next()
+                .unwrap_or(&base_manga_url);
+            if crate::is_valid_header("Referer", clean_referer)
+                && validate_sandboxed_url(clean_referer, &self.config.manifest.allowed_hosts)
+                    .is_ok()
+            {
+                headers.insert("Referer".into(), clean_referer.to_string());
+            }
         }
 
         Ok(HttpRequestSpec {

@@ -281,6 +281,8 @@ pub struct DeclarativeJsonPluginConfig {
     pub search_url_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub popular_url_template: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub latest_url_template: Option<String>,
     pub chapters_url_template: String,
     pub pages_url_template: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -294,6 +296,12 @@ pub struct DeclarativeJsonPluginConfig {
 
 pub struct DeclarativeJsonSourcePlugin {
     config: DeclarativeJsonPluginConfig,
+}
+
+pub(crate) fn is_valid_header(k: &str, v: &str) -> bool {
+    !k.trim().is_empty()
+        && !k.chars().any(|c| c.is_control() || c == ':')
+        && !v.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
 }
 
 pub(crate) fn url_encode(input: &str) -> String {
@@ -346,17 +354,16 @@ impl DeclarativeJsonSourcePlugin {
     fn merged_headers(&self) -> BTreeMap<String, String> {
         let mut h = BTreeMap::from([("Accept".into(), "application/json".into())]);
         if let Some(ref base) = self.config.base_url {
-            if !base.trim().is_empty() {
+            let trimmed = base.trim();
+            if !trimmed.is_empty() && is_valid_header("Referer", trimmed) {
                 h.insert(
                     "Referer".into(),
-                    format!("{}/", base.trim().trim_end_matches('/')),
+                    format!("{}/", trimmed.trim_end_matches('/')),
                 );
             }
         }
         for (k, v) in &self.config.headers {
-            if !k.chars().any(|c| c.is_control() || c == ':')
-                && !v.chars().any(|c| c == '\r' || c == '\n' || c == '\0')
-            {
+            if is_valid_header(k, v) {
                 h.insert(k.clone(), v.clone());
             }
         }
@@ -368,17 +375,39 @@ impl DeclarativeJsonSourcePlugin {
         query: &str,
         page: u32,
     ) -> Result<HttpRequestSpec, SourceError> {
+        self.build_search_request_with_filters(query, page, None, None, None)
+    }
+
+    pub fn build_search_request_with_filters(
+        &self,
+        query: &str,
+        page: u32,
+        sort: Option<&str>,
+        status: Option<&str>,
+        genre: Option<&str>,
+    ) -> Result<HttpRequestSpec, SourceError> {
         let tpl = if query.trim().is_empty() {
-            self.config
-                .popular_url_template
-                .as_deref()
-                .unwrap_or(&self.config.search_url_template)
+            if sort.is_some_and(|s| s.eq_ignore_ascii_case("latest")) {
+                self.config
+                    .latest_url_template
+                    .as_deref()
+                    .or(self.config.popular_url_template.as_deref())
+                    .unwrap_or(&self.config.search_url_template)
+            } else {
+                self.config
+                    .popular_url_template
+                    .as_deref()
+                    .unwrap_or(&self.config.search_url_template)
+            }
         } else {
             &self.config.search_url_template
         };
         let url = tpl
             .replace("{query}", &url_encode(query))
-            .replace("{page}", &page.to_string());
+            .replace("{page}", &page.to_string())
+            .replace("{sort}", &url_encode(sort.unwrap_or("")))
+            .replace("{status}", &url_encode(status.unwrap_or("")))
+            .replace("{genre}", &url_encode(genre.unwrap_or("")));
         validate_sandboxed_url(&url, &self.config.manifest.allowed_hosts)?;
         Ok(HttpRequestSpec {
             method: "GET".into(),
@@ -783,6 +812,19 @@ pub enum PluginAction {
     Search {
         query: String,
         page: u32,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        sort: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        genre: Option<String>,
+        #[serde(
+            default,
+            rename = "hideLocked",
+            alias = "hide_locked",
+            skip_serializing_if = "Option::is_none"
+        )]
+        hide_locked: Option<bool>,
     },
     Chapters {
         #[serde(rename = "mangaId", alias = "manga_id")]
@@ -809,29 +851,66 @@ pub fn build_plugin_request(
     nsfw_policy: NsfwPolicy,
     action: &PluginAction,
 ) -> Result<HttpRequestSpec, SourceError> {
-    bundle.validate()?;
     let m = bundle.manifest();
+    if m.abi_version != PLUGIN_ABI_VERSION {
+        return Err(SourceError::UnsupportedAbi(m.abi_version));
+    }
+    if m.plugin_id.trim().is_empty() || m.allowed_hosts.is_empty() {
+        return Err(SourceError::InvalidManifest(
+            "pluginId and allowedHosts must be non-empty".into(),
+        ));
+    }
     if m.is_nsfw && nsfw_policy == NsfwPolicy::Block {
         return Err(SourceError::NsfwBlocked(m.plugin_id.clone()));
     }
     match bundle {
         PluginBundle::DeclarativeJson(cfg) => {
+            bundle.validate()?;
             let p = DeclarativeJsonSourcePlugin::new((**cfg).clone());
             match action {
-                PluginAction::Search { query, page } => p.build_search_request(query, *page),
+                PluginAction::Search {
+                    query,
+                    page,
+                    sort,
+                    status,
+                    genre,
+                    ..
+                } => p.build_search_request_with_filters(
+                    query,
+                    *page,
+                    sort.as_deref(),
+                    status.as_deref(),
+                    genre.as_deref(),
+                ),
                 PluginAction::Chapters { manga_id } => p.build_chapters_request(manga_id),
                 PluginAction::Pages { chapter_id } => p.build_pages_request(chapter_id),
             }
         }
         PluginBundle::DeclarativeHtml(cfg) => {
+            bundle.validate()?;
             let p = DeclarativeHtmlSourcePlugin::new((**cfg).clone());
             match action {
-                PluginAction::Search { query, page } => p.build_search_request(query, *page),
+                PluginAction::Search {
+                    query,
+                    page,
+                    sort,
+                    status,
+                    genre,
+                    ..
+                } => p.build_search_request_with_filters(
+                    query,
+                    *page,
+                    sort.as_deref(),
+                    status.as_deref(),
+                    genre.as_deref(),
+                ),
                 PluginAction::Chapters { manga_id } => p.build_chapters_request(manga_id),
                 PluginAction::Pages { chapter_id } => p.build_pages_request(chapter_id),
             }
         }
         PluginBundle::WasmSandbox(cfg) => {
+            // Avoid double-compiling the wasmi module: build_request enforces zero-import,
+            // fuel/memory limits, method allowlist, header sanitization, and URL sandboxing.
             WasmSandboxSourcePlugin::new((**cfg).clone()).build_request(action)
         }
     }
@@ -1059,6 +1138,7 @@ mod tests {
                 search_url_template: "https://api.example-manga.org/search?q={query}&page={page}"
                     .into(),
                 popular_url_template: None,
+                latest_url_template: None,
                 chapters_url_template: "https://api.example-manga.org/manga/{mangaId}/chapters"
                     .into(),
                 pages_url_template: "https://api.example-manga.org/chapter/{chapterId}/pages"
@@ -1186,6 +1266,7 @@ mod tests {
             base_url: "https://demo-reader.example".into(),
             search_url_template: "https://demo-reader.example/search?q={query}&p={page}".into(),
             popular_url_template: None,
+            latest_url_template: None,
             chapters_url_template: None,
             chapters_method: None,
             chapters_suffix: None,
@@ -1218,6 +1299,10 @@ mod tests {
         let search_action = PluginAction::Search {
             query: "solo leveling".into(),
             page: 1,
+            sort: None,
+            status: None,
+            genre: None,
+            hide_locked: None,
         };
         let req = build_plugin_request(&bundle, NsfwPolicy::Block, &search_action).unwrap();
         assert_eq!(
@@ -1453,6 +1538,9 @@ mod tests {
             popular_url_template: Some(
                 "https://themesia.example/manga/?order=popular&page={page}".into(),
             ),
+            latest_url_template: Some(
+                "https://themesia.example/manga/?order=update&page={page}".into(),
+            ),
             chapters_url_template: None,
             chapters_method: None,
             chapters_suffix: None,
@@ -1485,6 +1573,13 @@ mod tests {
         assert_eq!(
             pop_req.url,
             "https://themesia.example/manga/?order=popular&page=2"
+        );
+        let latest_req = plugin
+            .build_search_request_with_filters("", 3, Some("latest"), None, None)
+            .unwrap();
+        assert_eq!(
+            latest_req.url,
+            "https://themesia.example/manga/?order=update&page=3"
         );
         assert_eq!(
             pop_req.headers.get("Referer").map(String::as_str),
@@ -1528,6 +1623,7 @@ mod tests {
             popular_url_template: Some(
                 "https://madara.example/manga/page/{page}/?m_orderby=views".into(),
             ),
+            latest_url_template: None,
             chapters_url_template: None,
             chapters_method: Some("POST".into()),
             chapters_suffix: Some("ajax/chapters/".into()),
@@ -1573,6 +1669,15 @@ mod tests {
             ch_req.headers.get("Referer").map(String::as_str),
             Some("https://madara.example/manga/omni-reader/")
         );
+
+        // Crafted query with CRLF must never inject CR/LF into Referer
+        let crlf_req = plugin
+            .build_chapters_request("https://madara.example/manga/omni-reader/?\r\nX-Evil: 1")
+            .unwrap();
+        assert_eq!(
+            crlf_req.headers.get("Referer").map(String::as_str),
+            Some("https://madara.example/manga/omni-reader/")
+        );
     }
 
     #[test]
@@ -1592,6 +1697,9 @@ mod tests {
                 .into(),
             popular_url_template: Some(
                 "https://api.hean.example/query?page={page}&orderBy=total_views".into(),
+            ),
+            latest_url_template: Some(
+                "https://api.hean.example/query?page={page}&orderBy=latest".into(),
             ),
             chapters_url_template: "https://api.hean.example/series/{mangaId}".into(),
             pages_url_template: "https://api.hean.example/chapter/{chapterId}".into(),

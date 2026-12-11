@@ -6,6 +6,11 @@
 uniffi::setup_scaffolding!();
 
 #[uniffi::export]
+pub fn core_info() -> String {
+    msync_ffi::core_info_json()
+}
+
+#[uniffi::export]
 pub fn canonicalize_tag(raw: String) -> String {
     msync_ffi::canonicalize_tag_json(&raw)
 }

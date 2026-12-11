@@ -388,8 +388,15 @@ impl SyncSnapshotState {
             }
             SyncOpType::ExtensionStoreUpsert
             | SyncOpType::ExtensionStoreDelete
-            | SyncOpType::MangaMigrated => {
+            | SyncOpType::MangaMigrated
+            | SyncOpType::TrackUpsert
+            | SyncOpType::TrackDelete
+            | SyncOpType::PortableRepoUpsert
+            | SyncOpType::PortableRepoDelete => {
                 report.applied += 1;
+            }
+            SyncOpType::Unknown => {
+                report.skipped_stale += 1;
             }
         }
     }

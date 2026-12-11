@@ -47,6 +47,12 @@ pub enum SyncOpType {
     MangaMigrated,
     WorkMerge,
     WorkSplit,
+    TrackUpsert,
+    TrackDelete,
+    PortableRepoUpsert,
+    PortableRepoDelete,
+    #[serde(other)]
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -81,6 +87,8 @@ pub struct WireExternalIds {
     pub mangaupdates: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mangadex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kitsu: Option<i64>,
 }
 
 /// Lightweight metadata carried alongside history/progress/favorite ops.
@@ -191,9 +199,17 @@ pub struct SyncOperation {
     pub replace_old: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub migrated_chapters: Option<Vec<MigratedChapterState>>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "targetWorkId",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub primary_work_id: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "sourceWorkId",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub absorbed_work_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub split_work_id: Option<String>,
@@ -259,16 +275,24 @@ impl TombstoneKind {
     }
 }
 
+/// Encodes operations as Gzipped JSON Lines (`.jsonl.gz`), matching Android `mihon-sync` `DeltaCodec`.
 pub fn encode_ops_gzip(ops: &[SyncOperation]) -> Result<Vec<u8>, ProtocolError> {
-    let json = serde_json::to_vec(ops)?;
     let mut encoder = GzEncoder::new(Vec::new(), Compression::default());
-    encoder.write_all(&json)?;
+    for op in ops {
+        let line = serde_json::to_vec(op)?;
+        encoder.write_all(&line)?;
+        encoder.write_all(b"\n")?;
+    }
     Ok(encoder.finish()?)
 }
 
 const MAX_SYNC_OPS_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 
+/// Decodes Gzipped JSON Lines (canonical v1) and transparently falls back to legacy Gzipped JSON arrays.
 pub fn decode_ops_gzip(bytes: &[u8]) -> Result<Vec<SyncOperation>, ProtocolError> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
     let decoder = GzDecoder::new(bytes);
     let mut limited = decoder.take((MAX_SYNC_OPS_DECOMPRESSED_BYTES + 1) as u64);
     let mut out = Vec::new();
@@ -279,7 +303,24 @@ pub fn decode_ops_gzip(bytes: &[u8]) -> Result<Vec<SyncOperation>, ProtocolError
             "decompressed sync ops exceed 64 MiB safety limit",
         )));
     }
-    Ok(serde_json::from_slice(&out)?)
+    let text = std::str::from_utf8(&out)
+        .map_err(|e| ProtocolError::Io(std::io::Error::new(std::io::ErrorKind::InvalidData, e)))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    if trimmed.starts_with('[') {
+        return Ok(serde_json::from_str(trimmed)?);
+    }
+    let mut ops = Vec::new();
+    for line in trimmed.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        ops.push(serde_json::from_str(line)?);
+    }
+    Ok(ops)
 }
 
 #[cfg(test)]
@@ -355,6 +396,7 @@ mod tests {
                     mal: Some(121496),
                     mangaupdates: Some("151349".into()),
                     mangadex: None,
+                    kitsu: Some(41370),
                 }),
                 canonical_tags: Some(vec!["action".into(), "fantasy".into(), "manhwa".into()]),
             }),
@@ -401,5 +443,46 @@ mod tests {
         let gz = encode_ops_gzip(&ops).unwrap();
         let decoded = decode_ops_gzip(&gz).unwrap();
         assert_eq!(decoded, ops);
+    }
+
+    #[test]
+    fn encodes_jsonl_and_decodes_both_jsonl_and_legacy_json_array() {
+        let mihon_jsonl = concat!(
+            r#"{"opId":"op-t1","deviceId":"dev-a","seq":1,"timestamp":1000,"type":"TRACK_UPSERT"}"#,
+            "\n",
+            r#"{"opId":"op-r1","deviceId":"dev-a","seq":2,"timestamp":2000,"type":"PORTABLE_REPO_UPSERT"}"#,
+            "\n",
+            r#"{"opId":"op-m1","deviceId":"dev-a","seq":3,"timestamp":3000,"type":"WORK_MERGE","targetWorkId":"ext:mal:1","sourceWorkId":"ext:mal:2"}"#,
+            "\n",
+            r#"{"opId":"op-x1","deviceId":"dev-a","seq":4,"timestamp":4000,"type":"FUTURE_SYNC_OP_V2"}"#,
+            "\n",
+        );
+
+        let mut gz_jsonl = GzEncoder::new(Vec::new(), Compression::default());
+        gz_jsonl.write_all(mihon_jsonl.as_bytes()).unwrap();
+        let decoded = decode_ops_gzip(&gz_jsonl.finish().unwrap()).unwrap();
+        assert_eq!(decoded.len(), 4);
+        assert_eq!(decoded[0].op_type, SyncOpType::TrackUpsert);
+        assert_eq!(decoded[1].op_type, SyncOpType::PortableRepoUpsert);
+        assert_eq!(decoded[2].primary_work_id.as_deref(), Some("ext:mal:1"));
+        assert_eq!(decoded[2].absorbed_work_id.as_deref(), Some("ext:mal:2"));
+        assert_eq!(decoded[3].op_type, SyncOpType::Unknown);
+
+        // Verify encode_ops_gzip emits newline-delimited JSON (not a JSON array)
+        let reencoded = encode_ops_gzip(&decoded[..3]).unwrap();
+        let mut plain = String::new();
+        GzDecoder::new(&reencoded[..])
+            .read_to_string(&mut plain)
+            .unwrap();
+        assert!(!plain.trim_start().starts_with('['));
+        assert_eq!(plain.lines().count(), 3);
+
+        // Verify legacy gzipped JSON array payloads still decode cleanly
+        let legacy_arr = r#"[{"opId":"old-1","deviceId":"dev-web","seq":1,"timestamp":1000,"type":"MANGA_FAVORITE","favorite":true}]"#;
+        let mut gz_arr = GzEncoder::new(Vec::new(), Compression::default());
+        gz_arr.write_all(legacy_arr.as_bytes()).unwrap();
+        let legacy_decoded = decode_ops_gzip(&gz_arr.finish().unwrap()).unwrap();
+        assert_eq!(legacy_decoded.len(), 1);
+        assert_eq!(legacy_decoded[0].op_type, SyncOpType::MangaFavorite);
     }
 }

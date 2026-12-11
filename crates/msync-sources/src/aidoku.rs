@@ -855,6 +855,9 @@ impl StoreItem {
     }
 }
 
+const MAX_STORE_ITEMS: usize = 4_096;
+const MAX_NET_REQUESTS: usize = 32;
+
 struct HostState<'a> {
     limits: StoreLimits,
     http: &'a dyn AidokuHttpClient,
@@ -863,6 +866,7 @@ struct HostState<'a> {
     defaults: HashMap<String, DefaultValue>,
     challenge_host: Option<String>,
     logs: Vec<String>,
+    net_requests: usize,
 }
 
 impl<'a> HostState<'a> {
@@ -880,10 +884,14 @@ impl<'a> HostState<'a> {
             defaults,
             challenge_host: None,
             logs: Vec::new(),
+            net_requests: 0,
         }
     }
 
     fn insert(&mut self, item: StoreItem) -> i32 {
+        if self.store.len() >= MAX_STORE_ITEMS {
+            return -3;
+        }
         let rid = self.next_rid;
         self.next_rid = self.next_rid.saturating_add(1);
         self.store.insert(rid, item);
@@ -942,6 +950,11 @@ fn read_encoded_item_at_ptr(caller: &mut Caller<'_, HostState<'_>>, ptr: u32) ->
 }
 
 fn execute_net_send(caller: &mut Caller<'_, HostState<'_>>, rid: i32) -> i32 {
+    if caller.data().net_requests >= MAX_NET_REQUESTS {
+        return -9;
+    }
+    caller.data_mut().net_requests += 1;
+
     let req_spec = {
         let Some(StoreItem::Request(req)) = caller.data_mut().store.get_mut(&rid) else {
             return -1;
@@ -953,6 +966,7 @@ fn execute_net_send(caller: &mut Caller<'_, HostState<'_>>, rid: i32) -> i32 {
             return -4;
         }
         let mut headers = req.headers.clone();
+        headers.retain(|k, v| crate::is_valid_header(k, v));
         if !headers.keys().any(|k| k.eq_ignore_ascii_case("user-agent")) {
             headers.insert("User-Agent".into(), DEFAULT_USER_AGENT.into());
         }
@@ -1234,11 +1248,7 @@ fn register_aidoku_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sou
                 let method_str = match method {
                     0 => "GET",
                     1 => "POST",
-                    2 => "PUT",
                     3 => "HEAD",
-                    4 => "DELETE",
-                    5 => "PATCH",
-                    6 => "OPTIONS",
                     _ => return -3,
                 };
                 c.data_mut().insert(StoreItem::Request(Box::new(NetReq {
@@ -1327,6 +1337,9 @@ fn register_aidoku_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sou
                 ) else {
                     return -2;
                 };
+                if !crate::is_valid_header(&k, &v) {
+                    return -4;
+                }
                 if let Some(StoreItem::Request(req)) = c.data_mut().store.get_mut(&rid) {
                     req.headers.insert(k, v);
                     0
@@ -1565,12 +1578,13 @@ fn register_html_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sourc
                     return -2;
                 };
                 let out = s
-                    .replace("&amp;", "&")
                     .replace("&lt;", "<")
                     .replace("&gt;", ">")
                     .replace("&quot;", "\"")
                     .replace("&#39;", "'")
-                    .replace("&apos;", "'");
+                    .replace("&apos;", "'")
+                    .replace("&nbsp;", "\u{00A0}")
+                    .replace("&amp;", "&");
                 c.data_mut().insert(StoreItem::String(out))
             },
         )
@@ -2075,17 +2089,24 @@ fn register_html_imports(linker: &mut Linker<HostState<'_>>) -> Result<(), Sourc
             |mut c: Caller<'_, HostState<'_>>, rid: i32| -> i32 {
                 let sibs = match c.data().store.get(&rid) {
                     Some(StoreItem::HtmlElement(e)) => e.html.tree.get(e.id).map(|n| {
-                        StoreItem::HtmlElementList(
+                        let mut prev: Vec<_> = n
+                            .prev_siblings()
+                            .filter(|s| s.value().is_element())
+                            .map(|s| e.child(s.id()))
+                            .collect();
+                        prev.reverse();
+                        prev.extend(
                             n.next_siblings()
                                 .filter(|s| s.value().is_element())
-                                .map(|s| e.child(s.id()))
-                                .collect(),
-                        )
+                                .map(|s| e.child(s.id())),
+                        );
+                        StoreItem::HtmlElementList(prev)
                     }),
                     Some(StoreItem::HtmlNode(e)) => e.html.tree.get(e.id).map(|n| {
-                        StoreItem::HtmlNodeList(
-                            n.next_siblings().map(|s| e.child(s.id())).collect(),
-                        )
+                        let mut prev: Vec<_> = n.prev_siblings().map(|s| e.child(s.id())).collect();
+                        prev.reverse();
+                        prev.extend(n.next_siblings().map(|s| e.child(s.id())));
+                        StoreItem::HtmlNodeList(prev)
                     }),
                     _ => return -1,
                 };
@@ -2599,7 +2620,8 @@ impl<'a> RunningAidoku<'a> {
             self.memory
                 .read(&self.store, (ptr as usize) + 8, &mut len_buf)
                 .map_err(|e| SourceError::Runtime(format!("Failed reading error len: {e}")))?;
-            let total_len = i32::from_le_bytes(len_buf).max(12) as usize;
+            let raw_len = i32::from_le_bytes(len_buf);
+            let total_len = raw_len.clamp(12, 64 * 1024) as usize;
             let mut msg_bytes = vec![0u8; total_len - 12];
             let _ = self
                 .memory
@@ -2879,7 +2901,7 @@ pub fn aidoku_page_list(
         .ok();
 
     for p in wire_pages {
-        if let WirePageContent::Url(url, ctx) = p.content {
+        if let WirePageContent::Url(mut url, ctx) = p.content {
             if validate_https_no_ssrf(&url).is_ok() {
                 if let Some(ref f) = img_req_fn {
                     let u_rid = rt.store.data_mut().insert(StoreItem::String(url.clone()));
@@ -2892,8 +2914,19 @@ pub fn aidoku_page_list(
                             if let Some(StoreItem::Request(req)) =
                                 rt.store.data().store.get(&req_rid)
                             {
-                                if !req.headers.is_empty() {
-                                    page_headers.insert(url.clone(), req.headers.clone());
+                                if let Some(ref rewritten) = req.url {
+                                    if validate_https_no_ssrf(rewritten).is_ok() {
+                                        url = rewritten.clone();
+                                    }
+                                }
+                                let clean_headers: BTreeMap<String, String> = req
+                                    .headers
+                                    .iter()
+                                    .filter(|(k, v)| crate::is_valid_header(k, v))
+                                    .map(|(k, v)| (k.clone(), v.clone()))
+                                    .collect();
+                                if !clean_headers.is_empty() {
+                                    page_headers.insert(url.clone(), clean_headers);
                                 }
                             }
                             rt.store.data_mut().store.remove(&req_rid);

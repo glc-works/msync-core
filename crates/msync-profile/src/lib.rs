@@ -166,10 +166,12 @@ impl ProfileRegistry {
     }
 
     pub fn active_profile(&self) -> &ProfileConfig {
+        static FALLBACK_DEFAULT: std::sync::OnceLock<ProfileConfig> = std::sync::OnceLock::new();
         self.profiles
             .iter()
             .find(|p| p.profile_id == self.active_profile_id)
-            .unwrap_or(&self.profiles[0])
+            .or_else(|| self.profiles.first())
+            .unwrap_or_else(|| FALLBACK_DEFAULT.get_or_init(ProfileConfig::default_profile))
     }
 
     pub fn add_profile(&mut self, mut config: ProfileConfig) -> String {
@@ -269,7 +271,7 @@ const MSE2_SALT_LEN: usize = 16;
 const MSE2_NONCE_LEN: usize = 12;
 const MSE2_PBKDF2_ITERS: u32 = 120_000;
 
-fn wipe_bytes(buf: &mut [u8]) {
+pub fn wipe_bytes(buf: &mut [u8]) {
     for b in buf.iter_mut() {
         // SAFETY: `b` is a valid, aligned mutable reference to stack-owned key bytes.
         unsafe { std::ptr::write_volatile(b, 0) };

@@ -18,11 +18,27 @@ pub struct S3SignParams<'a> {
     pub payload: &'a [u8],
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum S3SignError {
+    #[error("Invalid amzDate '{0}' (expected ASCII YYYYMMDDTHHMMSSZ)")]
+    InvalidAmzDate(String),
+}
+
 /// Pure-Rust AWS Signature V4 signer compatible with S3 / R2 / MinIO / Garage.
 pub struct S3SigV4Signer;
 
 impl S3SigV4Signer {
-    pub fn sign_headers(params: &S3SignParams<'_>) -> BTreeMap<String, String> {
+    pub fn try_sign_headers(
+        params: &S3SignParams<'_>,
+    ) -> Result<BTreeMap<String, String>, S3SignError> {
+        if params.amz_date.len() < 8
+            || !params.amz_date.is_ascii()
+            || !params.amz_date.as_bytes()[..8]
+                .iter()
+                .all(|b| b.is_ascii_digit())
+        {
+            return Err(S3SignError::InvalidAmzDate(params.amz_date.to_string()));
+        }
         let date_stamp = &params.amz_date[..8];
         let payload_hash = hex::encode(Sha256::digest(params.payload));
 
@@ -67,7 +83,11 @@ impl S3SigV4Signer {
         headers.insert("Authorization".into(), authorization);
         headers.insert("x-amz-date".into(), params.amz_date.into());
         headers.insert("x-amz-content-sha256".into(), payload_hash);
-        headers
+        Ok(headers)
+    }
+
+    pub fn sign_headers(params: &S3SignParams<'_>) -> BTreeMap<String, String> {
+        Self::try_sign_headers(params).unwrap_or_default()
     }
 }
 
@@ -92,11 +112,11 @@ pub fn parse_s3_list_objects_keys(xml: &str) -> Vec<String> {
             let raw = after_open[..end].trim();
             if !raw.is_empty() {
                 let decoded = raw
-                    .replace("&amp;", "&")
                     .replace("&lt;", "<")
                     .replace("&gt;", ">")
                     .replace("&quot;", "\"")
-                    .replace("&apos;", "'");
+                    .replace("&apos;", "'")
+                    .replace("&amp;", "&");
                 if !results.contains(&decoded) {
                     results.push(decoded);
                 }

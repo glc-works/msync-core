@@ -12,6 +12,7 @@ extern "C" {
  * Passing NULL is a safe no-op.
  */
 void msync_free_string(char *ptr);
+char *msync_core_info(void);
 
 /* Canonical tags, chapters, work matching & Layer-2 curated anchor catalog */
 char *msync_canonicalize_tag(const char *raw);
@@ -22,6 +23,7 @@ char *msync_enrich_works_from_catalog(const char *request_json);
 
 /* Sync v1 engine, Gzip JSON ops, WebDAV PROPFIND XML, and S3 SigV4 */
 char *msync_apply_sync_batch(const char *request_json);
+char *msync_compact_sync_ops(const char *ops_json);
 char *msync_encode_sync_ops_gzip_base64(const char *ops_json);
 char *msync_decode_sync_ops_gzip_base64(const char *gzip_base64);
 char *msync_sign_s3_request(const char *request_json);

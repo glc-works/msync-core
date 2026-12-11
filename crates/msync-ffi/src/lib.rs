@@ -12,21 +12,21 @@ use msync_canon::{
 };
 use msync_engine::{
     merge::compact_operations, parse_s3_list_objects_keys, parse_webdav_propfind_hrefs,
-    S3SigV4Signer, S3SignParams, SyncSnapshotState,
+    S3SigV4Signer, S3SignError, S3SignParams, SyncSnapshotState,
 };
 use msync_migrate::{
     decode_tachibk, export_works_to_tachibk, import_tachibk, inspect_cbz_bytes,
     pair_download_candidates, read_cbz_entry_bytes, DownloadCandidate, ExportWorkInput,
 };
 use msync_profile::{
-    decrypt_sync_payload, derive_e2e_key, encrypt_sync_payload, NsfwPolicy, ProfileConfig,
-    ProfileRegistry, DEFAULT_PROFILE_ID,
+    decrypt_sync_payload, derive_e2e_key, encrypt_sync_payload, wipe_bytes, NsfwPolicy,
+    ProfileConfig, ProfileRegistry, DEFAULT_PROFILE_ID,
 };
-use msync_protocol::{decode_ops_gzip, encode_ops_gzip, SyncOperation};
+use msync_protocol::{decode_ops_gzip, encode_ops_gzip, SyncOperation, SCHEMA_VERSION};
 use msync_sources::{
     build_plugin_request, parse_plugin_response, sha256_hex, verify_plugin_bundle_hash,
     verify_signed_repo_index, HttpResponseData, PluginAction, PluginBundle, SignedPluginRepoIndex,
-    SourcePluginKind, SourcePluginManifest,
+    SourceError, SourcePluginKind, SourcePluginManifest, PLUGIN_ABI_VERSION,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
@@ -46,6 +46,8 @@ pub enum FfiError {
     InvalidSaltLength,
     #[error("Invalid or duplicate profileId (use 3-64 ASCII letters, digits, '_' or '-', not 'default')")]
     InvalidProfileId,
+    #[error("S3 signing error: {0}")]
+    S3Sign(#[from] S3SignError),
     #[error("Protocol error: {0}")]
     Protocol(#[from] msync_protocol::ProtocolError),
     #[error("Migration error: {0}")]
@@ -55,7 +57,37 @@ pub enum FfiError {
     #[error("Profile error: {0}")]
     Profile(#[from] msync_profile::ProfileError),
     #[error("Source plugin error: {0}")]
-    Source(#[from] msync_sources::SourceError),
+    Source(#[from] SourceError),
+}
+
+impl FfiError {
+    pub fn error_code(&self) -> &'static str {
+        match self {
+            Self::Json(_) => "INVALID_JSON",
+            Self::Base64(_) => "INVALID_BASE64",
+            Self::Hex(_) => "INVALID_HEX",
+            Self::InvalidSaltLength => "INVALID_SALT_LENGTH",
+            Self::InvalidProfileId => "INVALID_PROFILE_ID",
+            Self::S3Sign(_) => "INVALID_S3_DATE",
+            Self::Protocol(_) => "PROTOCOL_ERROR",
+            Self::Migration(_) => "MIGRATION_ERROR",
+            Self::Archive(_) => "ARCHIVE_ERROR",
+            Self::Profile(_) => "PROFILE_ERROR",
+            Self::Source(src) => match src {
+                SourceError::UnsupportedAbi(_) => "UNSUPPORTED_ABI",
+                SourceError::InvalidManifest(_) => "INVALID_MANIFEST",
+                SourceError::SignatureInvalid(_) => "SIGNATURE_INVALID",
+                SourceError::PluginNotFound(_) => "PLUGIN_NOT_FOUND",
+                SourceError::NsfwBlocked(_) => "NSFW_BLOCKED",
+                SourceError::InsecureScheme(_) => "INSECURE_SCHEME",
+                SourceError::PrivateIpBlocked(_) => "PRIVATE_IP_BLOCKED",
+                SourceError::HostNotAllowed { .. } => "HOST_NOT_ALLOWED",
+                SourceError::RateLimited(_) => "RATE_LIMITED",
+                SourceError::ChallengeRequired(_) => "CHALLENGE_REQUIRED",
+                SourceError::Runtime(_) => "SOURCE_RUNTIME_ERROR",
+            },
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -66,6 +98,8 @@ struct FfiEnvelope<T: Serialize> {
     data: Option<T>,
     #[serde(skip_serializing_if = "Option::is_none")]
     error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    error_code: Option<&'static str>,
 }
 
 fn to_envelope_json<T: Serialize>(res: Result<T, FfiError>) -> String {
@@ -74,18 +108,54 @@ fn to_envelope_json<T: Serialize>(res: Result<T, FfiError>) -> String {
             ok: true,
             data: Some(data),
             error: None,
+            error_code: None,
         },
-        Err(err) => FfiEnvelope {
-            ok: false,
-            data: None,
-            error: Some(err.to_string()),
-        },
+        Err(err) => {
+            let code = err.error_code();
+            FfiEnvelope {
+                ok: false,
+                data: None,
+                error: Some(err.to_string()),
+                error_code: Some(code),
+            }
+        }
     };
-    serde_json::to_string(&env)
-        .unwrap_or_else(|_| r#"{"ok":false,"error":"serialization failed"}"#.to_string())
+    serde_json::to_string(&env).unwrap_or_else(|_| {
+        r#"{"ok":false,"error":"serialization failed","errorCode":"SERIALIZATION_FAILED"}"#
+            .to_string()
+    })
 }
 
 // --- High-level Rust facade (reused by C ABI, UniFFI, ohos-rs, and msync-wasm) ---
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CoreInfoResponse {
+    version: &'static str,
+    schema_version: u32,
+    plugin_abi_version: u32,
+    capabilities: &'static [&'static str],
+}
+
+pub fn core_info_json() -> String {
+    to_envelope_json(Ok(CoreInfoResponse {
+        version: env!("CARGO_PKG_VERSION"),
+        schema_version: SCHEMA_VERSION,
+        plugin_abi_version: PLUGIN_ABI_VERSION,
+        capabilities: &[
+            "sync_v1_jsonl",
+            "sync_v1_array_compat",
+            "mse1",
+            "mse2",
+            "plugin_tier1_json",
+            "plugin_tier2_html",
+            "plugin_tier3_wasm",
+            "plugin_action_filters",
+            "aidoku_aix",
+            "structured_error_codes",
+        ],
+    }))
+}
 
 pub fn canonicalize_tag_json(raw: &str) -> String {
     to_envelope_json(Ok(TagNormalizer::canonicalize(raw)))
@@ -283,7 +353,7 @@ pub fn sign_s3_request_json(request_json: &str) -> String {
         } else {
             BASE64.decode(req.payload_base64.trim())?
         };
-        let headers = S3SigV4Signer::sign_headers(&S3SignParams {
+        let headers = S3SigV4Signer::try_sign_headers(&S3SignParams {
             method: &req.method,
             host: &req.host,
             canonical_uri: &req.canonical_uri,
@@ -293,7 +363,7 @@ pub fn sign_s3_request_json(request_json: &str) -> String {
             secret_key: &req.secret_key,
             amz_date: &req.amz_date,
             payload: &payload,
-        });
+        })?;
         Ok(headers)
     })())
 }
@@ -470,10 +540,11 @@ pub fn encrypt_e2e_payload_base64(secret: &str, salt_hex: &str, plaintext_base64
         let salt: [u8; 16] = salt_vec
             .try_into()
             .map_err(|_| FfiError::InvalidSaltLength)?;
-        let key = derive_e2e_key(secret, &salt)?;
+        let mut key = derive_e2e_key(secret, &salt)?;
         let plaintext = BASE64.decode(plaintext_base64.trim())?;
-        let encrypted = encrypt_sync_payload(&key, &plaintext)?;
-        Ok(BASE64.encode(encrypted))
+        let encrypted = encrypt_sync_payload(&key, &plaintext);
+        wipe_bytes(&mut key);
+        Ok(BASE64.encode(encrypted?))
     })())
 }
 
@@ -495,8 +566,10 @@ pub fn decrypt_e2e_payload_base64(secret: &str, salt_hex: &str, envelope_base64:
             let salt: [u8; 16] = salt_vec
                 .try_into()
                 .map_err(|_| FfiError::InvalidSaltLength)?;
-            let key = derive_e2e_key(secret, &salt)?;
-            decrypt_sync_payload(&key, &envelope)?
+            let mut key = derive_e2e_key(secret, &salt)?;
+            let res = decrypt_sync_payload(&key, &envelope);
+            wipe_bytes(&mut key);
+            res?
         };
         Ok(BASE64.encode(decrypted))
     })())
@@ -762,6 +835,15 @@ fn into_c_string(s: String) -> *mut c_char {
         .into_raw()
 }
 
+fn ffi_catch<F: FnOnce() -> String + std::panic::UnwindSafe>(f: F) -> *mut c_char {
+    match std::panic::catch_unwind(f) {
+        Ok(json) => into_c_string(json),
+        Err(_) => into_c_string(
+            r#"{"ok":false,"error":"internal panic","errorCode":"INTERNAL_PANIC"}"#.into(),
+        ),
+    }
+}
+
 /// Frees a string previously returned by any `msync_*` C ABI function.
 ///
 /// # Safety
@@ -774,27 +856,48 @@ pub unsafe extern "C" fn msync_free_string(ptr: *mut c_char) {
 }
 
 #[no_mangle]
+pub extern "C" fn msync_core_info() -> *mut c_char {
+    ffi_catch(core_info_json)
+}
+
+#[no_mangle]
 pub extern "C" fn msync_canonicalize_tag(raw: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(raw) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(canonicalize_tag_json(input))
+    ffi_catch(|| canonicalize_tag_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_recommend_tags(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(recommend_tags_json(input))
+    ffi_catch(|| recommend_tags_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_apply_sync_batch(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(apply_sync_batch_json(input))
+    ffi_catch(|| apply_sync_batch_json(input))
+}
+
+#[no_mangle]
+pub extern "C" fn msync_compact_sync_ops(ops_json: *const c_char) -> *mut c_char {
+    let Some(input) = cstr_to_str(ops_json) else {
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
+    };
+    ffi_catch(|| compact_sync_ops_json(input))
 }
 
 #[no_mangle]
@@ -804,65 +907,81 @@ pub extern "C" fn msync_import_tachibk_base64(
     now_ms: i64,
 ) -> *mut c_char {
     let (Some(b64), Some(dev)) = (cstr_to_str(tachibk_base64), cstr_to_str(device_id)) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(import_tachibk_base64_json(b64, dev, now_ms))
+    ffi_catch(|| import_tachibk_base64_json(b64, dev, now_ms))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_add_profile(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(add_profile_json(input))
+    ffi_catch(|| add_profile_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_unlock_profile_by_pin(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(unlock_profile_by_pin_json(input))
+    ffi_catch(|| unlock_profile_by_pin_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_sign_s3_request(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(sign_s3_request_json(input))
+    ffi_catch(|| sign_s3_request_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_encode_sync_ops_gzip_base64(ops_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(ops_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(encode_sync_ops_gzip_base64(input))
+    ffi_catch(|| encode_sync_ops_gzip_base64(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_decode_sync_ops_gzip_base64(gzip_base64: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(gzip_base64) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(decode_sync_ops_gzip_base64(input))
+    ffi_catch(|| decode_sync_ops_gzip_base64(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_parse_webdav_hrefs(xml: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(xml) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(parse_webdav_hrefs_json(input))
+    ffi_catch(|| parse_webdav_hrefs_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_parse_s3_list_objects_keys(xml: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(xml) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(parse_s3_list_objects_keys_json(input))
+    ffi_catch(|| parse_s3_list_objects_keys_json(input))
 }
 
 #[no_mangle]
@@ -871,17 +990,21 @@ pub extern "C" fn msync_export_tachibk_base64(
     now_ms: i64,
 ) -> *mut c_char {
     let Some(input) = cstr_to_str(works_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(export_tachibk_base64_json(input, now_ms))
+    ffi_catch(|| export_tachibk_base64_json(input, now_ms))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_inspect_cbz_base64(cbz_base64: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(cbz_base64) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(inspect_cbz_base64_json(input))
+    ffi_catch(|| inspect_cbz_base64_json(input))
 }
 
 #[no_mangle]
@@ -890,9 +1013,11 @@ pub extern "C" fn msync_read_cbz_entry_base64(
     entry_name: *const c_char,
 ) -> *mut c_char {
     let (Some(b64), Some(entry)) = (cstr_to_str(cbz_base64), cstr_to_str(entry_name)) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(read_cbz_entry_base64_json(b64, entry))
+    ffi_catch(|| read_cbz_entry_base64_json(b64, entry))
 }
 
 #[no_mangle]
@@ -901,9 +1026,11 @@ pub extern "C" fn msync_encrypt_e2e_mse2_base64(
     plaintext_base64: *const c_char,
 ) -> *mut c_char {
     let (Some(sec), Some(plain)) = (cstr_to_str(secret), cstr_to_str(plaintext_base64)) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(encrypt_e2e_mse2_base64(sec, plain))
+    ffi_catch(|| encrypt_e2e_mse2_base64(sec, plain))
 }
 
 #[no_mangle]
@@ -917,9 +1044,11 @@ pub extern "C" fn msync_encrypt_e2e_payload_base64(
         cstr_to_str(salt_hex),
         cstr_to_str(plaintext_base64),
     ) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(encrypt_e2e_payload_base64(sec, salt, plain))
+    ffi_catch(|| encrypt_e2e_payload_base64(sec, salt, plain))
 }
 
 #[no_mangle]
@@ -933,9 +1062,11 @@ pub extern "C" fn msync_decrypt_e2e_payload_base64(
         cstr_to_str(salt_hex),
         cstr_to_str(envelope_base64),
     ) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(decrypt_e2e_payload_base64(sec, salt, env))
+    ffi_catch(|| decrypt_e2e_payload_base64(sec, salt, env))
 }
 
 #[no_mangle]
@@ -945,70 +1076,86 @@ pub extern "C" fn msync_parse_chapter_number(
     explicit_number: f64,
 ) -> *mut c_char {
     let Some(input) = cstr_to_str(name) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
     let explicit = if has_explicit != 0 {
         Some(explicit_number)
     } else {
         None
     };
-    into_c_string(parse_chapter_number_json(input, explicit))
+    ffi_catch(|| parse_chapter_number_json(input, explicit))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_match_canonical_work(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(match_canonical_work_json(input))
+    ffi_catch(|| match_canonical_work_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_enrich_works_from_catalog(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(enrich_works_from_catalog_json(input))
+    ffi_catch(|| enrich_works_from_catalog_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_pair_downloads(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(pair_downloads_json(input))
+    ffi_catch(|| pair_downloads_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_verify_source_repo_index(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(verify_source_repo_index_json(input))
+    ffi_catch(|| verify_source_repo_index_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_verify_source_plugin_bundle(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(verify_source_plugin_bundle_json(input))
+    ffi_catch(|| verify_source_plugin_bundle_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_build_source_plugin_request(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(build_source_plugin_request_json(input))
+    ffi_catch(|| build_source_plugin_request_json(input))
 }
 
 #[no_mangle]
 pub extern "C" fn msync_parse_source_plugin_response(request_json: *const c_char) -> *mut c_char {
     let Some(input) = cstr_to_str(request_json) else {
-        return into_c_string(r#"{"ok":false,"error":"null input"}"#.into());
+        return into_c_string(
+            r#"{"ok":false,"error":"null input","errorCode":"NULL_INPUT"}"#.into(),
+        );
     };
-    into_c_string(parse_source_plugin_response_json(input))
+    ffi_catch(|| parse_source_plugin_response_json(input))
 }
 
 #[cfg(test)]
@@ -1144,6 +1291,7 @@ mod tests {
             base_url: "https://demo.example.org".into(),
             search_url_template: "https://demo.example.org/search?q={query}&p={page}".into(),
             popular_url_template: None,
+            latest_url_template: None,
             chapters_url_template: Some("https://demo.example.org/series/{mangaId}".into()),
             chapters_method: None,
             chapters_suffix: None,
@@ -1262,5 +1410,31 @@ mod tests {
             parsed["data"]["page"]["items"][0]["canonicalTags"][0],
             "fantasy"
         );
+    }
+
+    #[test]
+    fn core_info_and_structured_error_codes_and_panic_safety() {
+        let info: serde_json::Value = serde_json::from_str(&core_info_json()).unwrap();
+        assert_eq!(info["ok"], true);
+        assert_eq!(info["data"]["version"], env!("CARGO_PKG_VERSION"));
+        assert_eq!(info["data"]["schemaVersion"], 1);
+        assert_eq!(info["data"]["pluginAbiVersion"], 1);
+
+        // Malformed S3 amzDate returns structured errorCode instead of panicking
+        let bad_s3 = sign_s3_request_json(
+            r#"{"method":"GET","host":"s3.example","canonicalUri":"/","region":"auto","accessKey":"k","secretKey":"s","amzDate":"bad"}"#,
+        );
+        let bad_s3_val: serde_json::Value = serde_json::from_str(&bad_s3).unwrap();
+        assert_eq!(bad_s3_val["ok"], false);
+        assert_eq!(bad_s3_val["errorCode"], "INVALID_S3_DATE");
+
+        // Empty ProfileRegistry must not panic
+        let empty_unlock = unlock_profile_by_pin_json(
+            r#"{"registry":{"profiles":[],"activeProfileId":"default"},"pin":"1234"}"#,
+        );
+        let empty_val: serde_json::Value = serde_json::from_str(&empty_unlock).unwrap();
+        assert_eq!(empty_val["ok"], true);
+        assert_eq!(empty_val["data"]["unlocked"], false);
+        assert_eq!(empty_val["data"]["activeProfileId"], "default");
     }
 }

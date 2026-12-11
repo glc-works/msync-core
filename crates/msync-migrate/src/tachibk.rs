@@ -342,6 +342,7 @@ pub fn import_tachibk(backup: &Backup, device_id: &str, now_ms: i64) -> TachibkI
                 mal: external_ids.mal,
                 mangaupdates: external_ids.mangaupdates.clone(),
                 mangadex: external_ids.mangadex.clone(),
+                kitsu: None,
             }),
             canonical_tags: if canonical_tags.is_empty() {
                 None
