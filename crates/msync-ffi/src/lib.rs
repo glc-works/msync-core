@@ -151,6 +151,7 @@ pub fn core_info_json() -> String {
             "plugin_tier2_html",
             "plugin_tier3_wasm",
             "plugin_action_filters",
+            #[cfg(feature = "aidoku")]
             "aidoku_aix",
             "structured_error_codes",
         ],
@@ -699,6 +700,7 @@ pub fn parse_source_plugin_response_json(request_json: &str) -> String {
 
 // --- Aidoku .aix WebAssembly source runtime ---
 
+#[cfg(feature = "aidoku")]
 pub fn parse_aidoku_repo_index_json(index_json: &str, index_url: &str, allow_nsfw: bool) -> String {
     to_envelope_json((|| {
         let summary = msync_sources::parse_aidoku_source_list(index_json, index_url, allow_nsfw)?;
@@ -706,6 +708,7 @@ pub fn parse_aidoku_repo_index_json(index_json: &str, index_url: &str, allow_nsf
     })())
 }
 
+#[cfg(feature = "aidoku")]
 pub fn inspect_aidoku_aix_base64_json(aix_base64: &str) -> String {
     to_envelope_json((|| {
         let bytes = BASE64.decode(aix_base64.trim())?;
@@ -714,6 +717,7 @@ pub fn inspect_aidoku_aix_base64_json(aix_base64: &str) -> String {
     })())
 }
 
+#[cfg(feature = "aidoku")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AidokuSearchRequestInput {
@@ -726,10 +730,12 @@ struct AidokuSearchRequestInput {
     defaults: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
 
+#[cfg(feature = "aidoku")]
 fn default_page_one() -> u32 {
     1
 }
 
+#[cfg(feature = "aidoku")]
 pub fn aidoku_search_json(
     aix_base64: &str,
     request_json: &str,
@@ -751,6 +757,7 @@ pub fn aidoku_search_json(
     })())
 }
 
+#[cfg(feature = "aidoku")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AidokuMangaUpdateRequestInput {
@@ -764,10 +771,12 @@ struct AidokuMangaUpdateRequestInput {
     defaults: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
 
+#[cfg(feature = "aidoku")]
 fn default_true() -> bool {
     true
 }
 
+#[cfg(feature = "aidoku")]
 pub fn aidoku_manga_update_json(
     aix_base64: &str,
     request_json: &str,
@@ -789,6 +798,7 @@ pub fn aidoku_manga_update_json(
     })())
 }
 
+#[cfg(feature = "aidoku")]
 #[derive(Debug, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct AidokuPageListRequestInput {
@@ -799,6 +809,7 @@ struct AidokuPageListRequestInput {
     defaults: Option<std::collections::HashMap<String, serde_json::Value>>,
 }
 
+#[cfg(feature = "aidoku")]
 pub fn aidoku_page_list_json(
     aix_base64: &str,
     request_json: &str,

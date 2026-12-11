@@ -28,6 +28,9 @@ use base64::engine::general_purpose::STANDARD as BASE64;
 use base64::Engine as _;
 use msync_canon::{ChapterNumberNormalizer, TagNormalizer};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::collections::VecDeque;
+use std::sync::{Mutex, OnceLock};
 use wasmi::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 
 pub const DEFAULT_WASM_MAX_FUEL: u64 = 5_000_000;
@@ -36,6 +39,23 @@ pub const DEFAULT_WASM_MAX_MEMORY_PAGES: u32 = 64; // 4 MiB
 pub const HARD_CAP_WASM_MAX_MEMORY_PAGES: u32 = 256; // 16 MiB
 pub const MAX_WASM_MODULE_BYTES: usize = 2 * 1024 * 1024; // 2 MiB
 pub const MAX_WASM_IO_BYTES: usize = 4 * 1024 * 1024; // 4 MiB
+const WASM_MODULE_CACHE_CAP: usize = 16;
+
+fn shared_wasm_engine() -> &'static Engine {
+    static ENGINE: OnceLock<Engine> = OnceLock::new();
+    ENGINE.get_or_init(|| {
+        let mut cfg = Config::default();
+        cfg.consume_fuel(true);
+        Engine::new(&cfg)
+    })
+}
+
+type WasmModuleCache = Mutex<VecDeque<([u8; 32], Module)>>;
+
+fn wasm_module_cache() -> &'static WasmModuleCache {
+    static CACHE: OnceLock<WasmModuleCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(VecDeque::with_capacity(WASM_MODULE_CACHE_CAP)))
+}
 
 fn default_max_fuel() -> u64 {
     DEFAULT_WASM_MAX_FUEL
@@ -130,10 +150,19 @@ impl WasmSandboxSourcePlugin {
 
     fn build_engine_and_module(&self) -> Result<(Engine, Module), SourceError> {
         let bytes = self.decode_wasm_bytes()?;
-        let mut engine_cfg = Config::default();
-        engine_cfg.consume_fuel(true);
-        let engine = Engine::new(&engine_cfg);
-        let module = Module::new(&engine, &bytes)
+        let hash: [u8; 32] = Sha256::digest(&bytes).into();
+        let engine = shared_wasm_engine();
+
+        if let Ok(mut cache) = wasm_module_cache().lock() {
+            if let Some(pos) = cache.iter().position(|(k, _)| *k == hash) {
+                let entry = cache.remove(pos).expect("index valid");
+                let module = entry.1.clone();
+                cache.push_back(entry);
+                return Ok((engine.clone(), module));
+            }
+        }
+
+        let module = Module::new(engine, &bytes)
             .map_err(|e| SourceError::InvalidManifest(format!("Invalid WASM module: {e}")))?;
 
         // Strict zero-import sandbox: disallow WASI, env, sockets, fs, or any host imports.
@@ -145,7 +174,14 @@ impl WasmSandboxSourcePlugin {
             )));
         }
 
-        Ok((engine, module))
+        if let Ok(mut cache) = wasm_module_cache().lock() {
+            if cache.len() >= WASM_MODULE_CACHE_CAP {
+                cache.pop_front();
+            }
+            cache.push_back((hash, module.clone()));
+        }
+
+        Ok((engine.clone(), module))
     }
 
     pub fn validate(&self) -> Result<(), SourceError> {

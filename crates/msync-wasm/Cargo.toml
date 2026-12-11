@@ -10,7 +10,7 @@ crate-type = ["rlib", "cdylib"]
 
 [dependencies]
 base64.workspace = true
-msync-ffi = { path = "../msync-ffi" }
+msync-ffi = { path = "../msync-ffi", default-features = false }
 msync-migrate = { path = "../msync-migrate" }
 serde = { workspace = true, features = ["derive"] }
 serde_json.workspace = true

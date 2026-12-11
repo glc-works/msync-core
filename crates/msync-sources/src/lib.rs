@@ -7,11 +7,13 @@
 //! - Per-plugin sliding-window rate limiting
 //! - Zero anti-bot/CAPTCHA bypass (interactive challenges return `ChallengeRequired` for host WebView)
 
+#[cfg(feature = "aidoku")]
 pub mod aidoku;
 pub mod html;
 pub mod repo;
 pub mod wasm_plugin;
 
+#[cfg(feature = "aidoku")]
 pub use aidoku::{
     aidoku_manga_update, aidoku_page_list, aidoku_search, inspect_aidoku_aix,
     parse_aidoku_source_list, AidokuAixInfo, AidokuContentRating, AidokuHttpClient,

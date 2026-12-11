@@ -5,23 +5,27 @@ edition.workspace = true
 license.workspace = true
 repository.workspace = true
 
+[features]
+default = ["aidoku"]
+aidoku = ["dep:chrono", "dep:ego-tree", "dep:postcard", "dep:url", "dep:zip"]
+
 [dependencies]
 base64.workspace = true
-chrono.workspace = true
+chrono = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
-ego-tree.workspace = true
+ego-tree = { workspace = true, optional = true }
 hex.workspace = true
 msync-canon = { path = "../msync-canon" }
 msync-profile = { path = "../msync-profile" }
-postcard.workspace = true
+postcard = { workspace = true, optional = true }
 scraper.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 thiserror.workspace = true
-url.workspace = true
+url = { workspace = true, optional = true }
 wasmi.workspace = true
-zip.workspace = true
+zip = { workspace = true, optional = true }
 
 [dev-dependencies]
 wat.workspace = true
