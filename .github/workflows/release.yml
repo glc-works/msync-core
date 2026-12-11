@@ -82,10 +82,14 @@ jobs:
         run: cargo install cargo-ndk --locked
       - name: Generate Kotlin & Swift UniFFI bindings
         run: |
-          cargo build --release -p msync-uniffi
+          # Use unstripped debug build so uniffi-bindgen can read static UNIFFI_META_* symbols
+          # (profile.release enables strip = "symbols" for smaller Android/native binaries).
+          cargo build -p msync-uniffi
           mkdir -p dist/uniffi/kotlin dist/uniffi/swift
-          cargo run --release -p msync-uniffi --bin uniffi-bindgen -- generate --library target/release/libmsync_uniffi.so --language kotlin --out-dir dist/uniffi/kotlin
-          cargo run --release -p msync-uniffi --bin uniffi-bindgen -- generate --library target/release/libmsync_uniffi.so --language swift --out-dir dist/uniffi/swift
+          cargo run -p msync-uniffi --bin uniffi-bindgen -- generate --library target/debug/libmsync_uniffi.so --language kotlin --out-dir dist/uniffi/kotlin
+          cargo run -p msync-uniffi --bin uniffi-bindgen -- generate --library target/debug/libmsync_uniffi.so --language swift --out-dir dist/uniffi/swift
+          test -f dist/uniffi/kotlin/uniffi/msync_uniffi/msync_uniffi.kt
+          test -f dist/uniffi/swift/msync_uniffi.swift
           tar -C dist/uniffi -czf dist/msync-uniffi-bindings.tar.gz kotlin swift
       - name: Cross-compile Android arm64-v8a & armeabi-v7a shared libraries
         run: |
