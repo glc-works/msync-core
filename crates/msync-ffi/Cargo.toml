@@ -8,6 +8,10 @@ repository.workspace = true
 [lib]
 crate-type = ["rlib", "cdylib", "staticlib"]
 
+[features]
+default = ["aidoku"]
+aidoku = ["msync-sources/aidoku"]
+
 [dependencies]
 base64.workspace = true
 hex.workspace = true
@@ -16,7 +20,7 @@ msync-engine = { path = "../msync-engine" }
 msync-migrate = { path = "../msync-migrate" }
 msync-profile = { path = "../msync-profile" }
 msync-protocol = { path = "../msync-protocol" }
-msync-sources = { path = "../msync-sources" }
+msync-sources = { path = "../msync-sources", default-features = false }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
